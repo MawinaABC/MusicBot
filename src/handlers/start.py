@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 
@@ -125,11 +126,14 @@ async def cb_quality_menu(
 
     user_id = callback.from_user.id
     current_q = await storage.get_user_quality(user_id, settings.default_quality)
-    await callback.message.edit_text(
-        f"🎛 <b>Качество по умолчанию:</b> {current_q} kbps\n"
-        "Выберите предпочитаемый битрейт:",
-        reply_markup=build_quality_settings_keyboard(current_q, sid=sid, page=page),
-    )
+    try:
+        await callback.message.edit_text(
+            f"🎛 <b>Качество по умолчанию:</b> {current_q} kbps\n"
+            "Выберите предпочитаемый битрейт:",
+            reply_markup=build_quality_settings_keyboard(current_q, sid=sid, page=page),
+        )
+    except TelegramBadRequest:
+        pass
     await callback.answer()
 
 
@@ -154,11 +158,14 @@ async def cb_set_quality(
     page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
 
     await storage.set_user_quality(callback.from_user.id, quality)
-    await callback.message.edit_text(
-        f"🎛 <b>Качество по умолчанию:</b> {quality} kbps\n"
-        "Настройка сохранена.",
-        reply_markup=build_quality_settings_keyboard(quality, sid=sid, page=page),
-    )
+    try:
+        await callback.message.edit_text(
+            f"🎛 <b>Качество по умолчанию:</b> {quality} kbps\n"
+            "Настройка сохранена.",
+            reply_markup=build_quality_settings_keyboard(quality, sid=sid, page=page),
+        )
+    except TelegramBadRequest:
+        pass
     await callback.answer(f"Установлено {quality} kbps")
 
 

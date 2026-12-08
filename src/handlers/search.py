@@ -219,13 +219,14 @@ async def cb_switch_provider(
             query, limit=settings.search_limit, provider=target_provider
         )
     except Exception as exc:  # noqa: BLE001
-        await callback.answer(f"Ошибка поиска: {exc}", show_alert=True)
+        await callback.message.answer(
+            f"❌ Ошибка поиска в {PROVIDER_LABELS[target_provider]}: {html.escape(str(exc))}"
+        )
         return
 
     if not tracks:
-        await callback.answer(
-            f"В {PROVIDER_LABELS[target_provider]} ничего не найдено.",
-            show_alert=True,
+        await callback.message.answer(
+            f"😔 В {PROVIDER_LABELS[target_provider]} ничего не найдено."
         )
         return
 
@@ -238,23 +239,26 @@ async def cb_switch_provider(
     default_q = await storage.get_user_quality(
         callback.from_user.id, settings.default_quality
     )
-    await callback.message.edit_text(
-        _format_search_header(
-            query,
-            actual_provider,
-            len(tracks),
-            page=0,
-            page_size=settings.page_size,
-        ),
-        reply_markup=build_search_keyboard(
-            sid=new_sid,
-            tracks=tracks,
-            page=0,
-            page_size=settings.page_size,
-            provider=actual_provider,
-            default_quality=default_q,
-        ),
-    )
+    try:
+        await callback.message.edit_text(
+            _format_search_header(
+                query,
+                actual_provider,
+                len(tracks),
+                page=0,
+                page_size=settings.page_size,
+            ),
+            reply_markup=build_search_keyboard(
+                sid=new_sid,
+                tracks=tracks,
+                page=0,
+                page_size=settings.page_size,
+                provider=actual_provider,
+                default_quality=default_q,
+            ),
+        )
+    except TelegramBadRequest:
+        pass
 
 
 @router.callback_query(F.data.startswith("tr:"))
@@ -294,16 +298,19 @@ async def cb_select_track(
     )
     cached = await storage.get_cached_qualities(track.key)
 
-    await callback.message.edit_text(
-        format_track_card(track, default_q, cached),
-        reply_markup=build_track_quality_keyboard(
-            track_key=track.key,
-            default_quality=default_q,
-            cached_qualities=cached,
-            sid=sid,
-            page=page,
-        ),
-    )
+    try:
+        await callback.message.edit_text(
+            format_track_card(track, default_q, cached),
+            reply_markup=build_track_quality_keyboard(
+                track_key=track.key,
+                default_quality=default_q,
+                cached_qualities=cached,
+                sid=sid,
+                page=page,
+            ),
+        )
+    except TelegramBadRequest:
+        pass
     await callback.answer()
 
 
@@ -375,12 +382,15 @@ async def cb_download_track(
         status_msg = await callback.message.answer(
             f"⏳ Скачиваю <b>{html.escape(track.display_name)}</b> ({quality} kbps)..."
         )
-        await callback.bot.send_chat_action(
-            chat_id=callback.message.chat.id, action=ChatAction.UPLOAD_AUDIO
-        )
 
         result = None
         try:
+            try:
+                await callback.bot.send_chat_action(
+                    chat_id=callback.message.chat.id, action=ChatAction.UPLOAD_VOICE
+                )
+            except Exception:  # noqa: BLE001
+                pass
             result = await downloader.download(track, quality)
             thumb = (
                 BufferedInputFile(result.thumbnail_bytes, filename="cover.jpg")
