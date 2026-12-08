@@ -50,7 +50,7 @@ python bot.py
 
 1. Зайдите на [Render Dashboard](https://dashboard.render.com/) -> **New +** -> **Blueprint**.
 2. Подключите репозиторий `MawinaABC/MusicBot`.
-3. Render автоматически прочитает `render.yaml`, создаст бесплатный Web Service (Docker) и попросит заполнить только `BOT_TOKEN` (переменную `YTDLP_COOKIES_B64` можно оставить пустой — она нужна только если IP датацентра Render временно попадёт под проверку YouTube).
+3. Render автоматически прочитает `render.yaml`, создаст бесплатный Web Service (Docker) и попросит заполнить только `BOT_TOKEN`.
 4. Нажмите **Apply** — бот соберётся, запустится в режиме `webhook` и сам зарегистрирует вебхук в Telegram.
 
 > **Если YouTube ограничит IP Render:** экспортируйте `cookies.txt` из браузера, закодируйте в base64 (`[Convert]::ToBase64String([IO.File]::ReadAllBytes("cookies.txt"))` в PowerShell) и вставьте строку в переменную `YTDLP_COOKIES_B64` в настройках Render. При ошибках скачивания с YouTube бот также автоматически пробует найти и скачать трек через SoundCloud.

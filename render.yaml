@@ -20,5 +20,3 @@ services:
         value: "true"
       - key: KEEP_ALIVE_INTERVAL_SEC
         value: "600"
-      - key: YTDLP_COOKIES_B64
-        sync: false
