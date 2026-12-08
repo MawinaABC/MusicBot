@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urlparse
 
 
 LOGGER = logging.getLogger("keep_alive_pinger")
@@ -47,10 +47,23 @@ def _load_dotenv_simple(env_path: Path) -> None:
         pass
 
 
-def build_target_url(base_url: str, path: str) -> str:
-    clean_base = base_url.strip().rstrip("/") + "/"
-    clean_path = path.lstrip("/")
-    return urljoin(clean_base, clean_path)
+def normalize_health_url(raw_url: str, path: str = "/health") -> str:
+    """Normalize a Render service URL to its health endpoint without duplicating /health."""
+    url = raw_url.strip()
+    if not url:
+        raise ValueError("URL cannot be empty.")
+    if not url.lower().startswith(("http://", "https://")):
+        url = f"https://{url}"
+
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        raise ValueError(f"Invalid URL: {raw_url}")
+
+    clean_path = parsed.path.rstrip("/")
+    if not clean_path:
+        suffix = "/" + path.lstrip("/") if path else ""
+        return f"{parsed.scheme}://{parsed.netloc}{suffix}"
+    return f"{parsed.scheme}://{parsed.netloc}{clean_path}"
 
 
 def ping_once(url: str, timeout: int, retries: int) -> bool:
@@ -148,7 +161,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    target_url = build_target_url(raw_url, args.path)
+    try:
+        target_url = normalize_health_url(raw_url, args.path)
+    except ValueError as exc:
+        LOGGER.error("%s", exc)
+        return 2
     signal.signal(signal.SIGINT, _handle_signal)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)

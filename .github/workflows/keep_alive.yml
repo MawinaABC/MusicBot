@@ -2,28 +2,33 @@ name: Keep Render Bot Awake
 
 on:
   schedule:
+    # Pings Render externally every 10 minutes so the free web service stays awake
     - cron: '*/10 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Wake up Render service
+      - name: Ping Render /health endpoint
         env:
-          TARGET_URL: ${{ vars.RENDER_APP_URL || secrets.RENDER_APP_URL }}
+          TARGET_URL: ${{ vars.RENDER_APP_URL || secrets.RENDER_APP_URL || vars.RENDER_URL || secrets.RENDER_URL || 'https://music-telegram-bot.onrender.com' }}
         run: |
-          if [ -z "$TARGET_URL" ]; then
-            echo "RENDER_APP_URL is not configured yet."
-            echo "Add repository variable RENDER_APP_URL in GitHub Settings -> Secrets and variables -> Actions -> Variables."
-            exit 0
+          BASE_URL="${TARGET_URL%/}"
+          if [[ "$BASE_URL" != */health ]]; then
+            HEALTH_URL="${BASE_URL}/health"
+          else
+            HEALTH_URL="$BASE_URL"
           fi
-          python keep_alive_pinger.py --once --url "$TARGET_URL" --retries 3 --timeout 60
+
+          echo "Pinging ${HEALTH_URL}..."
+          HTTP_CODE=$(curl -sS -o /tmp/health.out -w "%{http_code}" --max-time 60 --retry 1 --retry-delay 5 "$HEALTH_URL" || echo "000")
+          echo "HTTP status: ${HTTP_CODE}"
+          if [ -s /tmp/health.out ]; then
+            head -c 300 /tmp/health.out
+            echo ""
+          fi

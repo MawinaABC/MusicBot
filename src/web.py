@@ -58,7 +58,7 @@ async def run_webhook(
         await bot.set_webhook(
             url=full_webhook_url,
             secret_token=settings.webhook_secret,
-            drop_pending_updates=True,
+            drop_pending_updates=False,
         )
         LOGGER.info("Webhook registered at %s", full_webhook_url)
         if keep_alive and settings.keep_alive_enabled:

@@ -61,11 +61,10 @@ python bot.py
 
 На бесплатном тарифе Render усыпляет сервис через 15 минут без входящих HTTP-запросов. Чтобы бот не засыпал и ничего не приходилось делать вручную, в проект встроены сразу **3 варианта**:
 
-1. **Автоматический GitHub Actions (рекомендуется, работает в облаке 24/7 бесплатно):**
-   - В репозитории уже есть workflow [`.github/workflows/keep_alive.yml`](.github/workflows/keep_alive.yml), который запускается по расписанию каждые 10 минут (`*/10 * * * *`).
-   - Откройте в GitHub: **Settings -> Secrets and variables -> Actions -> Variables -> New repository variable**.
-   - Добавьте переменную `RENDER_APP_URL` со ссылкой вашего сервиса на Render, например `https://music-telegram-bot.onrender.com`.
-   - После этого GitHub Actions будет сам будить ваш сервис каждые 10 минут без вашего компьютера.
+1. **Автоматический GitHub Actions (работает в облаке 24/7 бесплатно без настроек):**
+   - В репозитории уже есть workflow [`.github/workflows/keep_alive.yml`](.github/workflows/keep_alive.yml), который каждые 10 минут (`*/10 * * * *`) отправляет быстрый `curl`-запрос на `https://music-telegram-bot.onrender.com/health`.
+   - Если Render выдаст вашему сервису домен с другим именем или суффиксом, укажите точный URL в GitHub: **Settings -> Secrets and variables -> Actions -> Variables -> `RENDER_APP_URL`** (или `RENDER_URL`).
+   - *Учитывайте лимит Render Free:* на аккаунт даётся **750 бесплатных часов в месяц** (~1 сервис 24/7). Если на том же аккаунте уже крутятся другие сервисы 24/7, лимит расходуется суммарно.
 2. **Встроенный self-pinger внутри бота (`src/keep_alive.py`):**
    - При `KEEP_ALIVE_ENABLED=true` (включено в `render.yaml`) бот сам раз в 600 секунд пингует свой `RENDER_EXTERNAL_URL/health`.
 3. **Автономная программа `keep_alive_pinger.py` (для запуска на любом ПК/сервере):**
