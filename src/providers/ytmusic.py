@@ -66,7 +66,7 @@ class YTMusicProvider(MusicProvider):
             title=title,
             artist=artist,
             duration=duration,
-            url=f"https://music.youtube.com/watch?v={video_id}",
+            url=f"https://www.youtube.com/watch?v={video_id}",
             thumbnail_url=cls._pick_thumbnail(item.get("thumbnails")),
             album=album,
         )

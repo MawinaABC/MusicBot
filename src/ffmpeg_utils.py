@@ -85,3 +85,33 @@ async def prepare_telegram_thumbnail(image_bytes: bytes) -> bytes | None:
     except Exception as exc:  # noqa: BLE001
         LOGGER.debug("Thumbnail conversion skipped: %s", exc)
     return None
+
+
+async def get_audio_duration(file_path: Path) -> int:
+    """Return rounded audio duration in seconds via ffprobe, or 0 on error."""
+    try:
+        ffmpeg_dir = Path(ensure_ffmpeg())
+        ffprobe_bin = ffmpeg_dir / (
+            "ffprobe.exe" if (ffmpeg_dir / "ffprobe.exe").exists() else "ffprobe"
+        )
+        if not ffprobe_bin.exists():
+            ffprobe_bin = Path(shutil.which("ffprobe") or "ffprobe")
+
+        proc = await asyncio.create_subprocess_exec(
+            str(ffprobe_bin),
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(file_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        if proc.returncode == 0 and stdout:
+            return max(0, int(round(float(stdout.decode("utf-8").strip()))))
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.debug("ffprobe duration check skipped for %s: %s", file_path, exc)
+    return 0

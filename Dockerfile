@@ -1,7 +1,11 @@
+FROM denoland/deno:bin AS deno-bin
+
 FROM python:3.11-slim
 
+COPY --from=deno-bin /deno /usr/local/bin/deno
+
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg nodejs ca-certificates curl \
+    && apt-get install -y --no-install-recommends ffmpeg ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
