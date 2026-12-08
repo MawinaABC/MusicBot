@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: music-telegram-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_MODE
+        value: auto
+      - key: DEFAULT_QUALITY
+        value: "192"
+      - key: MAX_DURATION_SEC
+        value: "900"
+      - key: MAX_FILE_SIZE_MB
+        value: "48"
+      - key: KEEP_ALIVE_ENABLED
+        value: "true"
+      - key: KEEP_ALIVE_INTERVAL_SEC
+        value: "600"
+      - key: YTDLP_COOKIES_B64
+        sync: false
