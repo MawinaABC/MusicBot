@@ -16,11 +16,7 @@ QUALITY_LABELS: dict[int, str] = {
 }
 
 PROVIDER_LABELS: dict[str, str] = {
-    "hitmo": "Hitmo",
-    "muzofond": "Muzofond",
-    "ytmusic": "YouTube Music",
     "soundcloud": "SoundCloud",
-    "audius": "Audius",
 }
 
 _FP_NOISE_RE = re.compile(
@@ -111,12 +107,9 @@ class Track:
 class DownloadResult:
     file_path: Path | None = None
     audio_bytes: bytes | None = None
-    direct_url: str | None = None
     filename: str = "track.mp3"
     thumbnail_bytes: bytes | None = None
     quality: int = 192
     file_size: int = 0
     duration: int = 0
-    used_fallback: bool = False
     temp_dir: Path | None = None
-    fallback_provider: str | None = None

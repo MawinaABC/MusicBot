@@ -38,17 +38,11 @@ async def main() -> None:
     await storage.init()
 
     http_client = HttpClient()
-    music_service = MusicService(
-        storage=storage, proxy_url=settings.proxy_url, http_client=http_client
-    )
+    music_service = MusicService(storage=storage, proxy_url=settings.proxy_url)
     downloader = Downloader(
         settings=settings,
         soundcloud=music_service.soundcloud,
-        hitmo=music_service.hitmo,
-        muzofond=music_service.muzofond,
-        audius=music_service.audius,
         http_client=http_client,
-        cooldown=music_service.cooldown,
     )
     keep_alive = KeepAliveTask(
         base_url=settings.keep_alive_url,

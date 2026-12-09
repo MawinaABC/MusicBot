@@ -11,7 +11,7 @@ import pytest
 from aiogram.enums import ChatAction
 
 from src.config import Settings
-from src.downloader import DownloadError
+from src.downloader import DownloadError, TrackDrmProtectedError
 from src.handlers.search import cb_download_track
 from src.models import DownloadResult, Track, make_track_key
 from src.storage import Storage
@@ -51,31 +51,31 @@ async def test_cb_download_track_sends_audio_caches_and_cleans_up(
     settings = _make_settings(tmp_path / "bot.db")
 
     track = Track(
-        key=make_track_key("ytmusic", "vid_ok"),
+        key=make_track_key("soundcloud", "vid_ok"),
         raw_id="vid_ok",
-        provider="ytmusic",
+        provider="soundcloud",
         title="Кукушка",
         artist="Кино",
         duration=210,
-        url="https://music.youtube.com/watch?v=vid_ok",
+        url="https://soundcloud.com/kino/kukushka",
     )
     await storage.save_tracks([track])
 
     dl_dir = tmp_path / "dl_tmp"
     dl_dir.mkdir()
-    mp3_file = dl_dir / "track.mp3"
-    mp3_file.write_bytes(b"ID3test-mp3-data")
+    m4a_file = dl_dir / "track.m4a"
+    m4a_file.write_bytes(b"ftypM4A-test-data")
 
     downloader = MagicMock()
     downloader.get_track_lock.return_value = asyncio.Lock()
     downloader.download = AsyncMock(
         return_value=DownloadResult(
-            file_path=mp3_file,
+            file_path=m4a_file,
+            filename="Кино - Кукушка.m4a",
             thumbnail_bytes=b"\xff\xd8\xff\xd9",
             quality=192,
-            file_size=mp3_file.stat().st_size,
+            file_size=m4a_file.stat().st_size,
             duration=210,
-            used_fallback=False,
             temp_dir=dl_dir,
         )
     )
@@ -161,6 +161,57 @@ async def test_cb_download_track_updates_status_on_download_error(
             settings=settings,
         )
         status_msg.edit_text.assert_awaited_once()
+        message.answer_audio.assert_not_awaited()
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_cb_download_track_shows_drm_message(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "drm.db")
+    await storage.init()
+    settings = _make_settings(tmp_path / "drm.db")
+
+    track = Track(
+        key=make_track_key("soundcloud", "drm1"),
+        raw_id="drm1",
+        provider="soundcloud",
+        title="DRM Song",
+        artist="Artist",
+        duration=180,
+        url="https://soundcloud.com/artist/drm-song",
+    )
+    await storage.save_tracks([track])
+
+    downloader = MagicMock()
+    downloader.get_track_lock.return_value = asyncio.Lock()
+    downloader.download = AsyncMock(side_effect=TrackDrmProtectedError("DRM"))
+
+    status_msg = SimpleNamespace(delete=AsyncMock(), edit_text=AsyncMock())
+    message = SimpleNamespace(
+        chat=SimpleNamespace(id=889),
+        answer=AsyncMock(return_value=status_msg),
+        answer_audio=AsyncMock(),
+    )
+    bot = SimpleNamespace(send_chat_action=AsyncMock())
+    callback = SimpleNamespace(
+        data=f"dl:{track.key}:192",
+        message=message,
+        bot=bot,
+        from_user=SimpleNamespace(id=103),
+        answer=AsyncMock(),
+    )
+
+    try:
+        await cb_download_track(
+            callback=callback,
+            storage=storage,
+            downloader=downloader,
+            settings=settings,
+        )
+        status_msg.edit_text.assert_awaited_once()
+        msg_text = status_msg.edit_text.await_args.args[0]
+        assert "DRM" in msg_text
         message.answer_audio.assert_not_awaited()
     finally:
         await storage.close()

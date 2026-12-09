@@ -66,10 +66,12 @@ async def test_storage_tracks_cache_and_sessions(tmp_path: Path) -> None:
         await storage.save_cached_audio(track.key, 128, "file_128", 3_000_000)
         await storage.save_cached_audio(track.key, 320, "file_320", 8_000_000)
 
-        assert await storage.get_cached_audio(track.key, 128) == "file_128"
-        assert await storage.get_cached_audio(track.key, 192) is None
-        assert await storage.get_cached_audio(track.key, 320) == "file_320"
-        assert await storage.get_cached_qualities(track.key) == {128, 320}
+        assert await storage.get_cached_audio_for_track(track, 128) == "file_128"
+        assert await storage.get_cached_audio_for_track(track, 192) is None
+        assert await storage.get_cached_audio_for_track(track, 320) == "file_320"
+        assert await storage.get_cached_qualities_for_track(track) == {128, 320}
+        batch = await storage.get_any_cached_audio_batch([track], preferred_quality=128)
+        assert batch == {track.key: ("file_128", 128)}
 
         # Preferred vs fallback quality lookup
         assert await storage.get_any_cached_audio(track.key, 128) == ("file_128", 128)
@@ -112,7 +114,7 @@ def test_keyboards_callback_data_under_64_bytes() -> None:
         tracks=tracks,
         page=1,
         page_size=6,
-        provider="ytmusic",
+        provider="soundcloud",
         default_quality=192,
     )
     quality_kb = build_track_quality_keyboard(
@@ -131,6 +133,7 @@ def test_keyboards_callback_data_under_64_bytes() -> None:
             for btn in row:
                 if btn.callback_data is not None:
                     assert len(btn.callback_data.encode("utf-8")) <= 64
+                    assert not btn.callback_data.startswith("sw:")
 
     # HTML escaping sanity check
     escaped = html.escape("<script>alert('x')</script>")

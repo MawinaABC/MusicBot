@@ -62,26 +62,12 @@ def build_search_keyboard(
             nav_row.append(InlineKeyboardButton(text="·", callback_data="noop"))
         rows.append(nav_row)
 
-    if provider == "hitmo":
-        other_provider, other_label = "mz", "🔎 Искать в Muzofond"
-    elif provider == "muzofond":
-        other_provider, other_label = "ytm", "🔎 Искать в YT Music"
-    elif provider == "ytmusic":
-        other_provider, other_label = "sc", "🔎 Искать в SoundCloud"
-    elif provider == "soundcloud":
-        other_provider, other_label = "au", "🔎 Искать в Audius"
-    else:
-        other_provider, other_label = "hm", "🔎 Искать в Hitmo"
-
+    _ = provider
     rows.append(
         [
             InlineKeyboardButton(
                 text=f"⚙️ Качество: {default_quality} kbps",
                 callback_data=f"qmenu:{sid}:{page}",
-            ),
-            InlineKeyboardButton(
-                text=other_label,
-                callback_data=f"sw:{sid}:{other_provider}",
             ),
         ]
     )

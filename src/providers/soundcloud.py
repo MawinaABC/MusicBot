@@ -13,6 +13,17 @@ from src.providers.base import MusicProvider
 LOGGER = logging.getLogger(__name__)
 
 
+class _QuietLogger:
+    def debug(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        LOGGER.debug("yt-dlp scsearch warning: %s", msg)
+
+    def error(self, msg: str) -> None:
+        LOGGER.debug("yt-dlp scsearch error: %s", msg)
+
+
 class SoundCloudProvider(MusicProvider):
     name = "soundcloud"
 
@@ -20,18 +31,21 @@ class SoundCloudProvider(MusicProvider):
         self._proxy_url = proxy_url
 
     def _search_sync(self, query: str, limit: int) -> list[Track]:
+        fetch_limit = min(max(limit * 2, limit + 10), 40)
         ydl_opts: dict = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "extract_flat": True,
             "ignoreerrors": True,
+            "socket_timeout": 15,
+            "logger": _QuietLogger(),
         }
         if self._proxy_url:
             ydl_opts["proxy"] = self._proxy_url
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(f"scsearch{limit}:{query}", download=False)
+            info = ydl.extract_info(f"scsearch{fetch_limit}:{query}", download=False)
 
         if not info or "entries" not in info:
             return []

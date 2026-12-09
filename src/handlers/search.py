@@ -8,20 +8,15 @@ import shutil
 
 from aiogram import F, Router
 from aiogram.enums import ChatAction
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
-from aiogram.types import (
-    BufferedInputFile,
-    CallbackQuery,
-    FSInputFile,
-    Message,
-    URLInputFile,
-)
+from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
 from src.config import Settings
 from src.downloader import (
     DownloadError,
     Downloader,
+    TrackDrmProtectedError,
     TrackTooLargeError,
     TrackTooLongError,
 )
@@ -191,89 +186,6 @@ async def cb_paginate(
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("sw:"))
-async def cb_switch_provider(
-    callback: CallbackQuery,
-    music_service: MusicService,
-    storage: Storage,
-    settings: Settings,
-) -> None:
-    if not callback.message or not callback.data:
-        await callback.answer()
-        return
-
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        await callback.answer()
-        return
-
-    sid, target_short = parts[1], parts[2]
-    provider_map = {
-        "hm": "hitmo",
-        "mz": "muzofond",
-        "ytm": "ytmusic",
-        "sc": "soundcloud",
-        "au": "audius",
-    }
-    target_provider = provider_map.get(target_short, "hitmo")
-
-    session = await storage.get_search_session(sid)
-    if not session:
-        await callback.answer(
-            "Результаты поиска устарели. Отправьте запрос заново.", show_alert=True
-        )
-        return
-
-    _owner_id, query, _old_provider, _keys = session
-    await callback.answer(f"Ищу в {PROVIDER_LABELS[target_provider]}...")
-
-    try:
-        tracks, actual_provider = await music_service.search(
-            query, limit=settings.search_limit, provider=target_provider
-        )
-    except Exception as exc:  # noqa: BLE001
-        await callback.message.answer(
-            f"❌ Ошибка поиска в {PROVIDER_LABELS[target_provider]}: {html.escape(str(exc))}"
-        )
-        return
-
-    if not tracks:
-        await callback.message.answer(
-            f"😔 В {PROVIDER_LABELS[target_provider]} ничего не найдено."
-        )
-        return
-
-    new_sid = await storage.create_search_session(
-        user_id=callback.from_user.id,
-        query=query,
-        provider=actual_provider,
-        track_keys=[t.key for t in tracks],
-    )
-    default_q = await storage.get_user_quality(
-        callback.from_user.id, settings.default_quality
-    )
-    try:
-        await callback.message.edit_text(
-            _format_search_header(
-                query,
-                actual_provider,
-                len(tracks),
-                page=0,
-                page_size=settings.page_size,
-            ),
-            reply_markup=build_search_keyboard(
-                sid=new_sid,
-                tracks=tracks,
-                page=0,
-                page_size=settings.page_size,
-                provider=actual_provider,
-                default_quality=default_q,
-            ),
-        )
-    except TelegramBadRequest:
-        pass
-
-
 @router.callback_query(F.data.startswith("tr:"))
 async def cb_select_track(
     callback: CallbackQuery,
@@ -313,8 +225,7 @@ async def cb_select_track(
         callback.from_user.id, settings.default_quality
     )
     cached = await storage.get_cached_qualities_for_track(track)
-    # Speculatively prefetch audio + cover art while user picks 128/192/320 kbps.
-    downloader.prefetch(track)
+    downloader.prefetch_thumbnail(track)
 
     try:
         await callback.message.edit_text(
@@ -417,48 +328,8 @@ async def cb_download_track(
                 else None
             )
             caption = f"🎧 {html.escape(track.display_name)} · <b>{quality} kbps</b>"
-            if result.used_fallback:
-                fb_label = PROVIDER_LABELS.get(
-                    result.fallback_provider or "soundcloud", "fallback"
-                )
-                caption += f" ({fb_label})"
 
-            if result.direct_url:
-                try:
-                    sent = await callback.message.answer_audio(
-                        audio=URLInputFile(result.direct_url, filename=result.filename),
-                        title=track.title,
-                        performer=track.artist,
-                        duration=result.duration or None,
-                        thumbnail=thumb,
-                        caption=caption,
-                    )
-                except (TelegramBadRequest, TelegramNetworkError) as url_exc:
-                    LOGGER.info(
-                        "Telegram URLInputFile failed (%s), falling back to RAM upload",
-                        url_exc,
-                    )
-                    result = await downloader.download(
-                        track, quality, allow_direct_url=False
-                    )
-                    thumb = (
-                        BufferedInputFile(result.thumbnail_bytes, filename="cover.jpg")
-                        if result.thumbnail_bytes
-                        else None
-                    )
-                    sent = await callback.message.answer_audio(
-                        audio=(
-                            BufferedInputFile(result.audio_bytes, filename=result.filename)
-                            if result.audio_bytes is not None
-                            else FSInputFile(result.file_path)
-                        ),
-                        title=track.title,
-                        performer=track.artist,
-                        duration=result.duration or None,
-                        thumbnail=thumb,
-                        caption=caption,
-                    )
-            elif result.audio_bytes is not None:
+            if result.audio_bytes is not None:
                 sent = await callback.message.answer_audio(
                     audio=BufferedInputFile(result.audio_bytes, filename=result.filename),
                     title=track.title,
@@ -470,7 +341,7 @@ async def cb_download_track(
             else:
                 assert result.file_path is not None
                 sent = await callback.message.answer_audio(
-                    audio=FSInputFile(result.file_path),
+                    audio=FSInputFile(result.file_path, filename=result.filename),
                     title=track.title,
                     performer=track.artist,
                     duration=result.duration or None,
@@ -491,6 +362,11 @@ async def cb_download_track(
                     await status_msg.delete()
                 except TelegramBadRequest:
                     pass
+        except TrackDrmProtectedError:
+            if status_msg:
+                await status_msg.edit_text(
+                    "🔒 Этот трек защищён SoundCloud Go+ (DRM). Попробуйте другой вариант из списка."
+                )
         except (TrackTooLongError, TrackTooLargeError) as exc:
             if status_msg:
                 await status_msg.edit_text(f"⚠️ {html.escape(str(exc))}")
@@ -498,8 +374,7 @@ async def cb_download_track(
             LOGGER.warning("Download failed for %s: %s", track.key, exc)
             if status_msg:
                 await status_msg.edit_text(
-                    "❌ Не удалось скачать этот трек из выбранного источника (ограничение или DRM). "
-                    "Попробуйте переключить источник кнопкой под списком результатов."
+                    "❌ Не удалось скачать этот трек из SoundCloud. Попробуйте другой вариант из списка."
                 )
         except Exception as exc:  # noqa: BLE001
             LOGGER.exception("Unexpected error sending track %s", track.key)

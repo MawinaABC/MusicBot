@@ -60,7 +60,7 @@ async def cmd_start(
             )
             cached = await storage.get_cached_qualities_for_track(track)
             if downloader is not None:
-                downloader.prefetch(track)
+                downloader.prefetch_thumbnail(track)
             await message.answer(
                 format_track_card(track, default_q, cached),
                 reply_markup=build_track_quality_keyboard(
@@ -99,8 +99,8 @@ async def cmd_help(message: Message, bot_username: str | None = None) -> None:
     text = (
         "📖 <b>Как пользоваться ботом:</b>\n\n"
         "1. Отправь текстом название трека, исполнителя или связку <code>[название] [автор]</code>.\n"
-        "2. Выбери нужный трек из списка (можно листать страницы ⬅️/➡️ или переключиться на SoundCloud).\n"
-        "3. Выбери качество MP3: <b>128</b>, <b>192</b> или <b>320 kbps</b>.\n\n"
+        "2. Выбери нужный трек из списка SoundCloud (можно листать страницы ⬅️/➡️).\n"
+        "3. Выбери качество: <b>128</b>, <b>192</b> или <b>320 kbps</b>.\n\n"
         "<b>Команды:</b>\n"
         "• /search &lt;запрос&gt; — поиск трека\n"
         "• /quality — выбрать качество по умолчанию\n"

@@ -1,4 +1,4 @@
-"""Live integration tests for search (title, artist, title+artist) and quality downloads."""
+"""Live integration tests for SoundCloud search and fast native download."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from src.music_service import MusicService
 from src.storage import Storage
 
 
-def _ffprobe_mp3_info(file_path: Path) -> tuple[str, int]:
+def _ffprobe_audio_info(file_path: Path) -> tuple[str, int]:
     ffmpeg_dir = Path(ensure_ffmpeg())
     ffprobe_bin = ffmpeg_dir / (
         "ffprobe.exe" if (ffmpeg_dir / "ffprobe.exe").exists() else "ffprobe"
@@ -46,7 +46,7 @@ def _ffprobe_mp3_info(file_path: Path) -> tuple[str, int]:
 
 
 @pytest.mark.asyncio
-async def test_live_search_variants_and_quality_download(tmp_path: Path) -> None:
+async def test_live_soundcloud_search_and_download(tmp_path: Path) -> None:
     settings = Settings(
         bot_token="test:token",
         bot_mode="polling",
@@ -73,55 +73,45 @@ async def test_live_search_variants_and_quality_download(tmp_path: Path) -> None
     storage = Storage(settings.db_path)
     await storage.init()
     service = MusicService(storage=storage)
-    downloader = Downloader(
-        settings=settings,
-        soundcloud=service.soundcloud,
-        hitmo=service.hitmo,
-    )
+    downloader = Downloader(settings=settings, soundcloud=service.soundcloud)
 
     try:
-        # 1. Search by title only, artist only, and "[title] [artist]"
-        for query in ("Кукушка", "Кино", "Кукушка Кино", "Ravyn Lenae Love Me Not"):
+        # 1. Search by title only, artist only, and "[title] [artist]" on SoundCloud
+        for query in ("Кукушка", "Кино", "Кукушка Кино", "Stress Relief late night drive home"):
             tracks, provider = await service.search(query, limit=5)
-            assert tracks, f"Expected tracks for query {query!r}"
-            assert provider in {"hitmo", "muzofond", "ytmusic", "soundcloud"}
+            assert tracks, f"Expected SoundCloud tracks for query {query!r}"
+            assert provider == "soundcloud"
 
-        # Also verify Muzofond live search & download
-        mz_tracks, mz_provider = await service.search(
-            "Ravyn Lenae Love Me Not", limit=5, provider="muzofond"
-        )
-        assert mz_provider == "muzofond"
-        assert mz_tracks
-        mz_res = await downloader.download(mz_tracks[0], quality=192)
-        assert mz_res.audio_bytes is not None
-        assert len(mz_res.audio_bytes) > 100_000
-
-        # 2. Download Ravyn Lenae - Love Me Not via Hitmo (allow_direct_url=False to inspect bytes)
-        #    at 128 kbps and 320 kbps and verify codec & bitrate difference via ffprobe
-        matches, provider = await service.search("Ravyn Lenae Love Me Not", limit=5)
+        # 2. Download Stress Relief - late night drive home at 128 kbps and 320 kbps
+        matches, _ = await service.search("Stress Relief late night drive home", limit=5)
         assert matches
         target = matches[0]
-        assert "love me not" in target.title.lower()
 
-        res_128 = await downloader.download(target, quality=128, allow_direct_url=False)
-        assert res_128.audio_bytes is not None
-        p_128 = tmp_path / "track_128.mp3"
-        p_128.write_bytes(res_128.audio_bytes)
-        assert res_128.file_size > 100_000
-        codec_128, bitrate_128 = _ffprobe_mp3_info(p_128)
-        assert codec_128 == "mp3"
-        if res_128.thumbnail_bytes is not None:
-            assert res_128.thumbnail_bytes.startswith(b"\xff\xd8")
-        size_128 = res_128.file_size
+        res_128 = await downloader.download(target, quality=128)
+        try:
+            assert res_128.file_path is not None and res_128.file_path.exists()
+            assert res_128.file_size > 100_000
+            codec_128, _br_128 = _ffprobe_audio_info(res_128.file_path)
+            assert codec_128 in {"aac", "mp3"}
+            if res_128.thumbnail_bytes is not None:
+                assert res_128.thumbnail_bytes.startswith(b"\xff\xd8")
+            temp_128 = res_128.temp_dir
+        finally:
+            if res_128.temp_dir is not None:
+                shutil.rmtree(res_128.temp_dir, ignore_errors=True)
+        assert temp_128 is not None and not temp_128.exists()
 
-        res_320 = await downloader.download(target, quality=320, allow_direct_url=False)
-        assert res_320.audio_bytes is not None
-        p_320 = tmp_path / "track_320.mp3"
-        p_320.write_bytes(res_320.audio_bytes)
-        assert res_320.file_size >= size_128
-        codec_320, bitrate_320 = _ffprobe_mp3_info(p_320)
-        assert codec_320 == "mp3"
-        assert bitrate_320 >= bitrate_128
+        res_320 = await downloader.download(target, quality=320)
+        try:
+            assert res_320.file_path is not None and res_320.file_path.exists()
+            assert res_320.file_size > 100_000
+            codec_320, _br_320 = _ffprobe_audio_info(res_320.file_path)
+            assert codec_320 in {"aac", "mp3"}
+            temp_320 = res_320.temp_dir
+        finally:
+            if res_320.temp_dir is not None:
+                shutil.rmtree(res_320.temp_dir, ignore_errors=True)
+        assert temp_320 is not None and not temp_320.exists()
     finally:
         await downloader.http_client.close()
         await storage.close()

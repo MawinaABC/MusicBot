@@ -3,6 +3,7 @@ services:
     name: music-telegram-bot
     runtime: docker
     plan: free
+    branch: main
     healthCheckPath: /health
     autoDeploy: true
     envVars:
