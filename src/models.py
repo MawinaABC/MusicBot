@@ -16,6 +16,7 @@ QUALITY_LABELS: dict[int, str] = {
 }
 
 PROVIDER_LABELS: dict[str, str] = {
+    "hitmo": "Hitmo",
     "ytmusic": "YouTube Music",
     "soundcloud": "SoundCloud",
 }
@@ -96,3 +97,4 @@ class DownloadResult:
     duration: int
     used_fallback: bool
     temp_dir: Path
+    fallback_provider: str | None = None

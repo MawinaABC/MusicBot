@@ -62,10 +62,12 @@ def build_search_keyboard(
             nav_row.append(InlineKeyboardButton(text="·", callback_data="noop"))
         rows.append(nav_row)
 
-    other_provider = "sc" if provider == "ytmusic" else "ytm"
-    other_label = (
-        "🔎 Искать в SoundCloud" if provider == "ytmusic" else "🔎 Искать в YT Music"
-    )
+    if provider == "hitmo":
+        other_provider, other_label = "ytm", "🔎 Искать в YT Music"
+    elif provider == "ytmusic":
+        other_provider, other_label = "sc", "🔎 Искать в SoundCloud"
+    else:
+        other_provider, other_label = "hm", "🔎 Искать в Hitmo"
 
     rows.append(
         [

@@ -202,7 +202,8 @@ async def cb_switch_provider(
         return
 
     sid, target_short = parts[1], parts[2]
-    target_provider = "soundcloud" if target_short == "sc" else "ytmusic"
+    provider_map = {"hm": "hitmo", "ytm": "ytmusic", "sc": "soundcloud"}
+    target_provider = provider_map.get(target_short, "hitmo")
 
     session = await storage.get_search_session(sid)
     if not session:
@@ -399,7 +400,10 @@ async def cb_download_track(
             )
             caption = f"🎧 {html.escape(track.display_name)} · <b>{quality} kbps</b>"
             if result.used_fallback:
-                caption += " (SoundCloud)"
+                fb_label = PROVIDER_LABELS.get(
+                    result.fallback_provider or "soundcloud", "fallback"
+                )
+                caption += f" ({fb_label})"
 
             sent = await callback.message.answer_audio(
                 audio=FSInputFile(result.file_path),
@@ -428,8 +432,8 @@ async def cb_download_track(
             LOGGER.warning("Download failed for %s: %s", track.key, exc)
             if status_msg:
                 await status_msg.edit_text(
-                    "❌ Не удалось скачать этот трек (возможно, он ограничен правообладателем). "
-                    "Попробуйте другой вариант из списка или переключите источник на SoundCloud."
+                    "❌ Не удалось скачать этот трек из выбранного источника (ограничение или DRM). "
+                    "Попробуйте переключить источник кнопкой под списком результатов."
                 )
         except Exception as exc:  # noqa: BLE001
             LOGGER.exception("Unexpected error sending track %s", track.key)

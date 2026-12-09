@@ -1,4 +1,4 @@
-"""Async audio downloader using yt-dlp + ffmpeg with quality selection and fallback."""
+"""Async audio downloader supporting direct Hitmo MP3, yt-dlp, and strict fallbacks."""
 
 from __future__ import annotations
 
@@ -17,11 +17,27 @@ from src.ffmpeg_utils import (
     ensure_ffmpeg,
     get_audio_duration,
     prepare_telegram_thumbnail,
+    transcode_mp3,
 )
-from src.models import ALLOWED_QUALITIES, DownloadResult, Track, sanitize_filename
+from src.models import (
+    ALLOWED_QUALITIES,
+    DownloadResult,
+    Track,
+    sanitize_filename,
+)
+from src.providers.hitmo import HITMO_BASE_URL, HitmoProvider
 from src.providers.soundcloud import SoundCloudProvider
 
 LOGGER = logging.getLogger(__name__)
+
+_HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Referer": f"{HITMO_BASE_URL}/",
+}
 
 _UNWANTED_VARIANT_WORDS: tuple[str, ...] = (
     "mashup",
@@ -36,7 +52,15 @@ _UNWANTED_VARIANT_WORDS: tuple[str, ...] = (
     "remix",
     "cover",
     "8-bit",
+    "1 hour",
+    "loop",
 )
+
+_TITLE_NOISE_RE = re.compile(
+    r"[\(\[](?:official\s*(?:audio|video|music\s*video|lyric\s*video)?|lyrics?|hd|4k|audio|visualizer)[\)\]]",
+    re.I,
+)
+_ARTIST_NOISE_RE = re.compile(r"\b(?:topic|vevo|official)\b", re.I)
 
 
 class DownloadError(Exception):
@@ -76,52 +100,94 @@ def normalize_download_url(track: Track) -> str:
 
 
 def _tokenize(text: str) -> set[str]:
-    return {tok for tok in re.findall(r"[a-zа-яё0-9]+", text.lower()) if len(tok) > 1}
+    tokens = re.findall(r"[a-zа-яё0-9]+", text.lower())
+    long_tokens = {tok for tok in tokens if len(tok) > 1}
+    return long_tokens if long_tokens else set(tokens)
 
 
-def rank_soundcloud_candidates(track: Track, candidates: list[Track]) -> list[Track]:
-    """Rank SoundCloud candidates so exact full-length matches beat mashups/remixes/previews."""
-    target_title_lower = track.title.lower()
-    target_title_tokens = _tokenize(track.title)
-    target_artist_tokens = _tokenize(track.artist)
+def _compact(text: str) -> str:
+    return "".join(re.findall(r"[a-zа-яё0-9]+", text.lower()))
 
-    def score(cand: Track) -> tuple[int, float]:
+
+def select_matching_candidates(track: Track, candidates: list[Track]) -> list[Track]:
+    """Strictly filter and rank cross-provider fallback candidates to avoid wrong songs."""
+    clean_target_title = _TITLE_NOISE_RE.sub("", track.title).strip()
+    target_title_lower = clean_target_title.lower()
+    target_title_tokens = _tokenize(clean_target_title)
+    target_title_compact = _compact(clean_target_title)
+
+    clean_target_artist = _ARTIST_NOISE_RE.sub("", track.artist).strip()
+    target_artist_tokens = _tokenize(clean_target_artist)
+    target_artist_compact = _compact(clean_target_artist)
+    has_known_artist = bool(
+        target_artist_tokens and clean_target_artist.lower() != "unknown artist"
+    )
+
+    scored: list[tuple[tuple[float, float, int], Track]] = []
+
+    for cand in candidates:
         cand_title_lower = cand.title.lower()
-        cand_full_lower = f"{cand.artist} {cand.title}".lower()
-        cand_tokens = _tokenize(cand_full_lower)
+        cand_full_text = f"{cand.artist} {cand.title}"
+        cand_tokens = _tokenize(cand_full_text)
+        cand_compact = _compact(cand_full_text)
 
-        # Strongly deprioritize 30-second Go+ previews when original track > 60s.
-        is_short_preview = 1 if (track.duration > 60 and 0 < cand.duration <= 32) else 0
+        # 1. Hard-reject 30s Go+ previews when original track > 60s.
+        if track.duration > 60 and 0 < cand.duration <= 32:
+            continue
 
-        penalty = 0.0
-        for bad_word in _UNWANTED_VARIANT_WORDS:
-            if bad_word in cand_title_lower and bad_word not in target_title_lower:
-                penalty += 40.0
-
-        # Reward matching title & artist tokens
-        title_overlap = (
-            len(target_title_tokens & cand_tokens) / max(1, len(target_title_tokens))
-        )
-        artist_overlap = (
-            len(target_artist_tokens & cand_tokens) / max(1, len(target_artist_tokens))
-        )
-        reward = title_overlap * 30.0 + artist_overlap * 20.0
-
-        # Penalize duration difference (capped)
+        # 2. Hard-reject wild duration mismatches (loops, 1-hour videos, wrong tracks).
         if track.duration > 0 and cand.duration > 0:
-            dur_diff = min(abs(cand.duration - track.duration), 180)
+            dur_diff = abs(cand.duration - track.duration)
+            if dur_diff > 35:
+                continue
         else:
-            dur_diff = 30
+            dur_diff = 20
 
-        return (is_short_preview, penalty + dur_diff - reward)
+        # 3. Hard-reject slowed/reverb/mashup/cover/remix/instrumental unless requested.
+        if any(
+            bad_word in cand_title_lower and bad_word not in target_title_lower
+            for bad_word in _UNWANTED_VARIANT_WORDS
+        ):
+            continue
 
-    return sorted(candidates, key=score)
+        # 4. Require strong title match.
+        title_overlap = len(target_title_tokens & cand_tokens) / max(
+            1, len(target_title_tokens)
+        )
+        title_substring = bool(
+            target_title_compact and target_title_compact in cand_compact
+        )
+        if title_overlap < 0.6 and not title_substring:
+            continue
+
+        # 5. Require artist match when artist is known.
+        artist_overlap = 1.0
+        if has_known_artist:
+            artist_overlap = len(target_artist_tokens & cand_tokens) / max(
+                1, len(target_artist_tokens)
+            )
+            artist_substring = bool(
+                target_artist_compact and target_artist_compact in cand_compact
+            )
+            if artist_overlap == 0 and not artist_substring:
+                continue
+
+        scored.append(((-title_overlap, -artist_overlap, dur_diff), cand))
+
+    scored.sort(key=lambda item: item[0])
+    return [cand for _score, cand in scored]
 
 
 class Downloader:
-    def __init__(self, settings: Settings, soundcloud: SoundCloudProvider) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        soundcloud: SoundCloudProvider,
+        hitmo: HitmoProvider | None = None,
+    ) -> None:
         self.settings = settings
         self.soundcloud = soundcloud
+        self.hitmo = hitmo or HitmoProvider(proxy_url=settings.proxy_url)
         self._semaphore = asyncio.Semaphore(3)
         self._track_locks: dict[tuple[str, int], asyncio.Lock] = {}
 
@@ -132,6 +198,53 @@ class Downloader:
             lock = asyncio.Lock()
             self._track_locks[pair] = lock
         return lock
+
+    async def _download_direct_mp3(
+        self, track: Track, quality: int, out_dir: Path
+    ) -> tuple[Path, int]:
+        """Download direct MP3 stream (Hitmo) and transcode to exact requested bitrate."""
+        raw_path = out_dir / "source.mp3"
+        safe_stem = sanitize_filename(f"{track.artist} - {track.title}")
+        final_path = out_dir / f"{safe_stem}.mp3"
+
+        max_raw_bytes = max(self.settings.max_file_size_bytes * 2, 80 * 1024 * 1024)
+        timeout = aiohttp.ClientTimeout(total=60)
+
+        async with aiohttp.ClientSession(
+            timeout=timeout, headers=_HTTP_HEADERS
+        ) as session:
+            async with session.get(
+                track.url, proxy=self.settings.proxy_url, allow_redirects=True
+            ) as resp:
+                if resp.status != 200:
+                    raise DownloadError(f"Direct MP3 HTTP {resp.status}")
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in content_type:
+                    raise DownloadError("Direct MP3 URL returned HTML instead of audio.")
+
+                total = 0
+                with raw_path.open("wb") as handle:
+                    async for chunk in resp.content.iter_chunked(65536):
+                        total += len(chunk)
+                        if total > max_raw_bytes:
+                            raise TrackTooLargeError(
+                                f"Исходный файл слишком большой (лимит {self.settings.max_file_size_mb} МБ)."
+                            )
+                        handle.write(chunk)
+
+        if total < 10_000:
+            raise DownloadError("Downloaded audio file is unexpectedly small.")
+
+        await transcode_mp3(
+            input_path=raw_path,
+            output_path=final_path,
+            quality=quality,
+            title=track.title,
+            artist=track.artist,
+        )
+        raw_path.unlink(missing_ok=True)
+        actual_duration = await get_audio_duration(final_path)
+        return final_path, (actual_duration or track.duration)
 
     def _download_sync(self, track: Track, quality: int, out_dir: Path) -> Path:
         ffmpeg_dir = ensure_ffmpeg()
@@ -190,31 +303,48 @@ class Downloader:
             LOGGER.debug("Failed to fetch thumbnail %s: %s", url, exc)
         return None
 
+    async def _download_via_hitmo_fallback(
+        self, track: Track, quality: int, temp_dir: Path
+    ) -> tuple[Path, int] | None:
+        query = f"{track.artist} {track.title}".strip()
+        try:
+            found = await self.hitmo.search(query, limit=12)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Hitmo fallback search failed for %r: %s", query, exc)
+            return None
+
+        matches = select_matching_candidates(track, found)
+        for idx, cand in enumerate(matches[:2]):
+            attempt_dir = temp_dir / f"hm_{idx}"
+            attempt_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                return await self._download_direct_mp3(cand, quality, attempt_dir)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning(
+                    "Hitmo fallback candidate #%d (%s) failed: %s",
+                    idx + 1,
+                    cand.url,
+                    exc,
+                )
+        return None
+
     async def _download_via_soundcloud_fallback(
         self, track: Track, quality: int, temp_dir: Path
     ) -> tuple[Path, int]:
-        """Try up to top 3 ranked SoundCloud candidates, skipping 30s Go+ previews when possible."""
-        queries = [f"{track.artist} {track.title}".strip()]
-        if track.title.strip() and track.title.strip() != queries[0]:
-            queries.append(track.title.strip())
+        """Try up to 3 strictly matching SoundCloud candidates, skipping 30s Go+ previews."""
+        query = f"{track.artist} {track.title}".strip()
+        try:
+            found = await self.soundcloud.search(query, limit=10)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("SoundCloud fallback search failed for %r: %s", query, exc)
+            found = []
 
-        candidates: list[Track] = []
-        for q in queries:
-            try:
-                found = await self.soundcloud.search(q, limit=8)
-                if found:
-                    candidates = rank_soundcloud_candidates(track, found)
-                    break
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("SoundCloud fallback search failed for %r: %s", q, exc)
-
-        if not candidates:
-            raise DownloadError("SoundCloud fallback returned no matching tracks.")
+        matches = select_matching_candidates(track, found)
+        if not matches:
+            raise DownloadError("No strictly matching track found in fallback sources.")
 
         last_error: Exception | None = None
-        preview_fallback: tuple[Path, int] | None = None
-
-        for idx, cand in enumerate(candidates[:3]):
+        for idx, cand in enumerate(matches[:3]):
             attempt_dir = temp_dir / f"sc_{idx}"
             attempt_dir.mkdir(parents=True, exist_ok=True)
             try:
@@ -222,18 +352,12 @@ class Downloader:
                     self._download_sync, cand, quality, attempt_dir
                 )
                 actual_duration = await get_audio_duration(file_path)
-                if (
-                    track.duration > 75
-                    and 0 < actual_duration < 42
-                    and idx < min(len(candidates), 3) - 1
-                ):
+                if track.duration > 75 and 0 < actual_duration < 42:
                     LOGGER.info(
-                        "Skipping SoundCloud 30s preview (%ds) for %s, trying next candidate",
+                        "Skipping SoundCloud 30s preview (%ds) for %s",
                         actual_duration,
                         cand.url,
                     )
-                    if preview_fallback is None:
-                        preview_fallback = (file_path, actual_duration)
                     continue
                 return file_path, (actual_duration or cand.duration or track.duration)
             except Exception as exc:  # noqa: BLE001
@@ -244,9 +368,6 @@ class Downloader:
                     cand.url,
                     exc,
                 )
-
-        if preview_fallback is not None:
-            return preview_fallback
 
         raise DownloadError(f"SoundCloud fallback failed: {last_error}")
 
@@ -262,6 +383,7 @@ class Downloader:
 
         temp_dir = Path(tempfile.mkdtemp(prefix="musicbot_"))
         used_fallback = False
+        fallback_provider: str | None = None
         final_duration = track.duration
 
         try:
@@ -269,30 +391,51 @@ class Downloader:
                 thumb_task = asyncio.create_task(
                     self._fetch_thumbnail(track.thumbnail_url)
                 )
-                try:
-                    file_path = await asyncio.to_thread(
-                        self._download_sync, track, quality, temp_dir
-                    )
-                except Exception as primary_exc:
-                    if track.provider != "ytmusic":
-                        thumb_task.cancel()
-                        raise DownloadError(str(primary_exc)) from primary_exc
-
-                    LOGGER.warning(
-                        "Primary YouTube download failed for %s (%s), trying SoundCloud fallback",
-                        track.raw_id,
-                        primary_exc,
-                    )
+                if track.provider == "hitmo":
                     try:
-                        file_path, final_duration = (
-                            await self._download_via_soundcloud_fallback(
-                                track, quality, temp_dir
-                            )
+                        file_path, final_duration = await self._download_direct_mp3(
+                            track, quality, temp_dir
                         )
-                        used_fallback = True
-                    except Exception as fb_exc:
+                    except TrackTooLargeError:
                         thumb_task.cancel()
-                        raise DownloadError(str(fb_exc)) from fb_exc
+                        raise
+                    except Exception as exc:
+                        thumb_task.cancel()
+                        raise DownloadError(str(exc)) from exc
+                else:
+                    try:
+                        file_path = await asyncio.to_thread(
+                            self._download_sync, track, quality, temp_dir
+                        )
+                    except Exception as primary_exc:
+                        if track.provider != "ytmusic":
+                            thumb_task.cancel()
+                            raise DownloadError(str(primary_exc)) from primary_exc
+
+                        LOGGER.warning(
+                            "Primary YouTube download failed for %s (%s), trying Hitmo/SoundCloud fallback",
+                            track.raw_id,
+                            primary_exc,
+                        )
+                        hm_res = await self._download_via_hitmo_fallback(
+                            track, quality, temp_dir
+                        )
+                        if hm_res is not None:
+                            file_path, final_duration = hm_res
+                            used_fallback = True
+                            fallback_provider = "hitmo"
+                        else:
+                            try:
+                                file_path, final_duration = (
+                                    await self._download_via_soundcloud_fallback(
+                                        track, quality, temp_dir
+                                    )
+                                )
+                                used_fallback = True
+                                fallback_provider = "soundcloud"
+                            except Exception as fb_exc:
+                                thumb_task.cancel()
+                                raise DownloadError(str(fb_exc)) from fb_exc
 
                 thumbnail_bytes = await thumb_task
 
@@ -312,6 +455,7 @@ class Downloader:
                 duration=final_duration,
                 used_fallback=used_fallback,
                 temp_dir=temp_dir,
+                fallback_provider=fallback_provider,
             )
         except Exception:
             shutil.rmtree(temp_dir, ignore_errors=True)

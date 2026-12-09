@@ -18,7 +18,9 @@ from src.storage import Storage
 
 def _ffprobe_mp3_info(file_path: Path) -> tuple[str, int]:
     ffmpeg_dir = Path(ensure_ffmpeg())
-    ffprobe_bin = ffmpeg_dir / ("ffprobe.exe" if (ffmpeg_dir / "ffprobe.exe").exists() else "ffprobe")
+    ffprobe_bin = ffmpeg_dir / (
+        "ffprobe.exe" if (ffmpeg_dir / "ffprobe.exe").exists() else "ffprobe"
+    )
     if not ffprobe_bin.exists():
         ffprobe_bin = Path(shutil.which("ffprobe") or "ffprobe")
 
@@ -71,22 +73,25 @@ async def test_live_search_variants_and_quality_download(tmp_path: Path) -> None
     storage = Storage(settings.db_path)
     await storage.init()
     service = MusicService(storage=storage)
-    downloader = Downloader(settings=settings, soundcloud=service.soundcloud)
+    downloader = Downloader(
+        settings=settings,
+        soundcloud=service.soundcloud,
+        hitmo=service.hitmo,
+    )
 
     try:
         # 1. Search by title only, artist only, and "[title] [artist]"
-        for query in ("Кукушка", "Кино", "Кукушка Кино"):
+        for query in ("Кукушка", "Кино", "Кукушка Кино", "Ravyn Lenae Love Me Not"):
             tracks, provider = await service.search(query, limit=5)
             assert tracks, f"Expected tracks for query {query!r}"
-            assert provider in {"ytmusic", "soundcloud"}
+            assert provider in {"hitmo", "ytmusic", "soundcloud"}
 
-        # 2. Pick a short track (<= 3 min) for fast 128 kbps vs 320 kbps download verification
-        short_candidates, _ = await service.search("Rick Astley Never Gonna Give You Up", limit=8)
-        assert short_candidates
-        target = min(
-            [t for t in short_candidates if 30 <= t.duration <= 240] or short_candidates,
-            key=lambda t: t.duration or 999,
-        )
+        # 2. Download Ravyn Lenae - Love Me Not (previously DRM-blocked on SC + blocked on Render YT)
+        #    at 128 kbps and 320 kbps and verify codec & bitrate difference via ffprobe
+        matches, provider = await service.search("Ravyn Lenae Love Me Not", limit=5)
+        assert matches
+        target = matches[0]
+        assert "love me not" in target.title.lower()
 
         res_128 = await downloader.download(target, quality=128)
         try:

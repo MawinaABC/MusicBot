@@ -115,3 +115,47 @@ async def get_audio_duration(file_path: Path) -> int:
     except Exception as exc:  # noqa: BLE001
         LOGGER.debug("ffprobe duration check skipped for %s: %s", file_path, exc)
     return 0
+
+
+async def transcode_mp3(
+    input_path: Path,
+    output_path: Path,
+    quality: int,
+    title: str,
+    artist: str,
+) -> Path:
+    """Re-encode an audio file to MP3 at the requested CBR bitrate with ID3 tags."""
+    ffmpeg_dir = ensure_ffmpeg()
+    ffmpeg_bin = str(
+        Path(ffmpeg_dir)
+        / ("ffmpeg.exe" if (Path(ffmpeg_dir) / "ffmpeg.exe").exists() else "ffmpeg")
+    )
+    if not Path(ffmpeg_bin).exists():
+        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+
+    proc = await asyncio.create_subprocess_exec(
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(input_path),
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        f"{quality}k",
+        "-metadata",
+        f"title={title}",
+        "-metadata",
+        f"artist={artist}",
+        str(output_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+    if proc.returncode != 0 or not output_path.is_file():
+        err_msg = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"FFmpeg transcode failed: {err_msg}")
+    return output_path
