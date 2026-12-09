@@ -9,7 +9,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from src.models import ALLOWED_QUALITIES, Track
+from src.models import ALLOWED_QUALITIES, Track, make_track_fingerprint
 
 
 class Storage:
@@ -42,6 +42,7 @@ class Storage:
                 url TEXT NOT NULL,
                 thumbnail_url TEXT,
                 album TEXT,
+                extra_urls_json TEXT NOT NULL DEFAULT '[]',
                 updated_at INTEGER NOT NULL
             );
 
@@ -52,6 +53,15 @@ class Storage:
                 file_size INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 PRIMARY KEY (track_key, quality)
+            );
+
+            CREATE TABLE IF NOT EXISTS audio_fingerprint_cache (
+                fingerprint TEXT NOT NULL,
+                quality INTEGER NOT NULL,
+                file_id TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (fingerprint, quality)
             );
 
             CREATE TABLE IF NOT EXISTS user_settings (
@@ -73,6 +83,14 @@ class Storage:
                 ON audio_cache (created_at DESC);
             """
         )
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(tracks)").fetchall()
+        }
+        if "extra_urls_json" not in cols:
+            self._conn.execute(
+                "ALTER TABLE tracks ADD COLUMN extra_urls_json TEXT NOT NULL DEFAULT '[]'"
+            )
         self._conn.commit()
 
     async def init(self) -> None:
@@ -92,6 +110,11 @@ class Storage:
 
     @staticmethod
     def _row_to_track(row: sqlite3.Row) -> Track:
+        raw_extra = row["extra_urls_json"] if "extra_urls_json" in row.keys() else "[]"
+        try:
+            extra_urls = tuple(str(u) for u in json.loads(raw_extra or "[]") if u)
+        except Exception:  # noqa: BLE001
+            extra_urls = ()
         return Track(
             key=row["key"],
             raw_id=row["raw_id"],
@@ -102,6 +125,7 @@ class Storage:
             url=row["url"],
             thumbnail_url=row["thumbnail_url"],
             album=row["album"],
+            extra_urls=extra_urls,
         )
 
     def _save_tracks_sync(self, tracks: list[Track]) -> None:
@@ -110,8 +134,8 @@ class Storage:
         conn.executemany(
             """
             INSERT INTO tracks (
-                key, raw_id, provider, title, artist, duration, url, thumbnail_url, album, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                key, raw_id, provider, title, artist, duration, url, thumbnail_url, album, extra_urls_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET
                 title = excluded.title,
                 artist = excluded.artist,
@@ -119,6 +143,7 @@ class Storage:
                 url = excluded.url,
                 thumbnail_url = excluded.thumbnail_url,
                 album = excluded.album,
+                extra_urls_json = excluded.extra_urls_json,
                 updated_at = excluded.updated_at
             """,
             [
@@ -132,6 +157,7 @@ class Storage:
                     t.url,
                     t.thumbnail_url,
                     t.album,
+                    json.dumps(list(t.extra_urls)),
                     now,
                 )
                 for t in tracks
@@ -217,8 +243,114 @@ class Storage:
         async with self._lock:
             return await asyncio.to_thread(self._get_cached_qualities_sync, track_key)
 
+    def _get_cached_audio_for_track_sync(self, track: Track, quality: int) -> str | None:
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT file_id FROM audio_cache WHERE track_key = ? AND quality = ?",
+            (track.key, quality),
+        ).fetchone()
+        if row:
+            return str(row["file_id"])
+        fp = make_track_fingerprint(track.artist, track.title, track.duration)
+        row_fp = conn.execute(
+            "SELECT file_id FROM audio_fingerprint_cache WHERE fingerprint = ? AND quality = ?",
+            (fp, quality),
+        ).fetchone()
+        return str(row_fp["file_id"]) if row_fp else None
+
+    async def get_cached_audio_for_track(self, track: Track, quality: int) -> str | None:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._get_cached_audio_for_track_sync, track, quality
+            )
+
+    def _get_cached_qualities_for_track_sync(self, track: Track) -> set[int]:
+        conn = self._require_conn()
+        rows = conn.execute(
+            "SELECT quality FROM audio_cache WHERE track_key = ?",
+            (track.key,),
+        ).fetchall()
+        qualities = {int(row["quality"]) for row in rows}
+        fp = make_track_fingerprint(track.artist, track.title, track.duration)
+        rows_fp = conn.execute(
+            "SELECT quality FROM audio_fingerprint_cache WHERE fingerprint = ?",
+            (fp,),
+        ).fetchall()
+        qualities.update(int(row["quality"]) for row in rows_fp)
+        return qualities
+
+    async def get_cached_qualities_for_track(self, track: Track) -> set[int]:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._get_cached_qualities_for_track_sync, track
+            )
+
+    def _get_any_cached_audio_batch_sync(
+        self, tracks: list[Track], preferred_quality: int
+    ) -> dict[str, tuple[str, int]]:
+        if not tracks:
+            return {}
+        conn = self._require_conn()
+        keys = [t.key for t in tracks]
+        placeholders = ",".join("?" for _ in keys)
+        rows = conn.execute(
+            f"SELECT track_key, quality, file_id FROM audio_cache WHERE track_key IN ({placeholders})",
+            keys,
+        ).fetchall()
+
+        by_key_q: dict[str, dict[int, str]] = {}
+        for row in rows:
+            by_key_q.setdefault(str(row["track_key"]), {})[int(row["quality"])] = str(
+                row["file_id"]
+            )
+
+        # Also check fingerprint cache in one batch for tracks not hit by track_key
+        missing = [t for t in tracks if t.key not in by_key_q]
+        by_fp_q: dict[str, dict[int, str]] = {}
+        if missing:
+            fps = list(
+                {make_track_fingerprint(t.artist, t.title, t.duration) for t in missing}
+            )
+            fp_ph = ",".join("?" for _ in fps)
+            fp_rows = conn.execute(
+                f"SELECT fingerprint, quality, file_id FROM audio_fingerprint_cache WHERE fingerprint IN ({fp_ph})",
+                fps,
+            ).fetchall()
+            for row in fp_rows:
+                by_fp_q.setdefault(str(row["fingerprint"]), {})[
+                    int(row["quality"])
+                ] = str(row["file_id"])
+
+        result: dict[str, tuple[str, int]] = {}
+        for track in tracks:
+            q_map = by_key_q.get(track.key)
+            if not q_map:
+                fp = make_track_fingerprint(track.artist, track.title, track.duration)
+                q_map = by_fp_q.get(fp)
+            if not q_map:
+                continue
+            if preferred_quality in q_map:
+                result[track.key] = (q_map[preferred_quality], preferred_quality)
+            else:
+                best_q = max(q_map.keys())
+                result[track.key] = (q_map[best_q], best_q)
+        return result
+
+    async def get_any_cached_audio_batch(
+        self, tracks: list[Track], preferred_quality: int
+    ) -> dict[str, tuple[str, int]]:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._get_any_cached_audio_batch_sync, tracks, preferred_quality
+            )
+
     def _save_cached_audio_sync(
-        self, track_key: str, quality: int, file_id: str, file_size: int
+        self,
+        track_key: str,
+        quality: int,
+        file_id: str,
+        file_size: int,
+        track: Track | None = None,
     ) -> None:
         conn = self._require_conn()
         now = int(time.time())
@@ -233,14 +365,32 @@ class Storage:
             """,
             (track_key, quality, file_id, file_size, now),
         )
+        if track is not None:
+            fp = make_track_fingerprint(track.artist, track.title, track.duration)
+            conn.execute(
+                """
+                INSERT INTO audio_fingerprint_cache (fingerprint, quality, file_id, file_size, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(fingerprint, quality) DO UPDATE SET
+                    file_id = excluded.file_id,
+                    file_size = excluded.file_size,
+                    created_at = excluded.created_at
+                """,
+                (fp, quality, file_id, file_size, now),
+            )
         conn.commit()
 
     async def save_cached_audio(
-        self, track_key: str, quality: int, file_id: str, file_size: int
+        self,
+        track_key: str,
+        quality: int,
+        file_id: str,
+        file_size: int,
+        track: Track | None = None,
     ) -> None:
         async with self._lock:
             await asyncio.to_thread(
-                self._save_cached_audio_sync, track_key, quality, file_id, file_size
+                self._save_cached_audio_sync, track_key, quality, file_id, file_size, track
             )
 
     def _get_recent_cached_tracks_sync(self, limit: int = 10) -> list[tuple[Track, str, int]]:

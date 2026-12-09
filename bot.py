@@ -13,6 +13,7 @@ from aiogram.enums import ParseMode
 from src.config import load_settings
 from src.downloader import Downloader
 from src.handlers import inline, search, start
+from src.http_client import HttpClient
 from src.keep_alive import KeepAliveTask
 from src.music_service import MusicService
 from src.storage import Storage
@@ -36,11 +37,16 @@ async def main() -> None:
     storage = Storage(settings.db_path)
     await storage.init()
 
-    music_service = MusicService(storage=storage, proxy_url=settings.proxy_url)
+    http_client = HttpClient()
+    music_service = MusicService(
+        storage=storage, proxy_url=settings.proxy_url, http_client=http_client
+    )
     downloader = Downloader(
         settings=settings,
         soundcloud=music_service.soundcloud,
         hitmo=music_service.hitmo,
+        muzofond=music_service.muzofond,
+        http_client=http_client,
     )
     keep_alive = KeepAliveTask(
         base_url=settings.keep_alive_url,
@@ -51,6 +57,12 @@ async def main() -> None:
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    try:
+        me = await bot.get_me()
+        bot_username = me.username or ""
+    except Exception:  # noqa: BLE001
+        bot_username = ""
+
     dp = Dispatcher()
     dp.workflow_data.update(
         {
@@ -58,6 +70,7 @@ async def main() -> None:
             "storage": storage,
             "music_service": music_service,
             "downloader": downloader,
+            "bot_username": bot_username,
         }
     )
 
@@ -72,6 +85,7 @@ async def main() -> None:
         else:
             await run_polling(bot, dp, settings, keep_alive=keep_alive)
     finally:
+        await http_client.close()
         await storage.close()
         await bot.session.close()
 

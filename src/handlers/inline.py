@@ -32,12 +32,14 @@ async def on_inline_query(
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    bot_username: str | None = None,
 ) -> None:
     query = " ".join((inline_query.query or "").strip().split())
     user_id = inline_query.from_user.id
     default_q = await storage.get_user_quality(user_id, settings.default_quality)
-    me = await inline_query.bot.get_me()
-    bot_username = me.username or ""
+    if not bot_username:
+        me = await inline_query.bot.get_me()
+        bot_username = me.username or ""
 
     if len(query) < 2:
         recent = await storage.get_recent_cached_tracks(limit=10)
@@ -73,9 +75,10 @@ async def on_inline_query(
         await inline_query.answer(results=[], cache_time=5, is_personal=True)
         return
 
+    cached_map = await storage.get_any_cached_audio_batch(tracks, default_q)
     results: list[InlineQueryResultCachedAudio | InlineQueryResultArticle] = []
     for track in tracks:
-        cached = await storage.get_any_cached_audio(track.key, default_q)
+        cached = cached_map.get(track.key)
         if cached:
             file_id, q = cached
             results.append(

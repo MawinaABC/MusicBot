@@ -8,9 +8,15 @@ import shutil
 
 from aiogram import F, Router
 from aiogram.enums import ChatAction
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    FSInputFile,
+    Message,
+    URLInputFile,
+)
 
 from src.config import Settings
 from src.downloader import (
@@ -202,7 +208,12 @@ async def cb_switch_provider(
         return
 
     sid, target_short = parts[1], parts[2]
-    provider_map = {"hm": "hitmo", "ytm": "ytmusic", "sc": "soundcloud"}
+    provider_map = {
+        "hm": "hitmo",
+        "mz": "muzofond",
+        "ytm": "ytmusic",
+        "sc": "soundcloud",
+    }
     target_provider = provider_map.get(target_short, "hitmo")
 
     session = await storage.get_search_session(sid)
@@ -264,7 +275,10 @@ async def cb_switch_provider(
 
 @router.callback_query(F.data.startswith("tr:"))
 async def cb_select_track(
-    callback: CallbackQuery, storage: Storage, settings: Settings
+    callback: CallbackQuery,
+    storage: Storage,
+    downloader: Downloader,
+    settings: Settings,
 ) -> None:
     if not callback.message or not callback.data:
         await callback.answer()
@@ -297,7 +311,9 @@ async def cb_select_track(
     default_q = await storage.get_user_quality(
         callback.from_user.id, settings.default_quality
     )
-    cached = await storage.get_cached_qualities(track.key)
+    cached = await storage.get_cached_qualities_for_track(track)
+    # Speculatively prefetch audio + cover art while user picks 128/192/320 kbps.
+    downloader.prefetch(track)
 
     try:
         await callback.message.edit_text(
@@ -349,8 +365,8 @@ async def cb_download_track(
         )
         return
 
-    # 1. Instant cache hit check
-    cached_file_id = await storage.get_cached_audio(track.key, quality)
+    # 1. Instant cross-provider cache hit check
+    cached_file_id = await storage.get_cached_audio_for_track(track, quality)
     if cached_file_id:
         await callback.answer("⚡ Отправляю из кэша...")
         await callback.message.answer_audio(
@@ -369,7 +385,7 @@ async def cb_download_track(
 
     async with lock:
         # Double-check cache after acquiring lock (deduplicates concurrent clicks)
-        cached_file_id = await storage.get_cached_audio(track.key, quality)
+        cached_file_id = await storage.get_cached_audio_for_track(track, quality)
         if cached_file_id:
             await callback.message.answer_audio(
                 audio=cached_file_id,
@@ -381,7 +397,7 @@ async def cb_download_track(
             return
 
         status_msg = await callback.message.answer(
-            f"⏳ Скачиваю <b>{html.escape(track.display_name)}</b> ({quality} kbps)..."
+            f"⏳ Загружаю <b>{html.escape(track.display_name)}</b> ({quality} kbps)..."
         )
 
         result = None
@@ -392,6 +408,7 @@ async def cb_download_track(
                 )
             except Exception:  # noqa: BLE001
                 pass
+
             result = await downloader.download(track, quality)
             thumb = (
                 BufferedInputFile(result.thumbnail_bytes, filename="cover.jpg")
@@ -405,20 +422,68 @@ async def cb_download_track(
                 )
                 caption += f" ({fb_label})"
 
-            sent = await callback.message.answer_audio(
-                audio=FSInputFile(result.file_path),
-                title=track.title,
-                performer=track.artist,
-                duration=result.duration or None,
-                thumbnail=thumb,
-                caption=caption,
-            )
+            if result.direct_url:
+                try:
+                    sent = await callback.message.answer_audio(
+                        audio=URLInputFile(result.direct_url, filename=result.filename),
+                        title=track.title,
+                        performer=track.artist,
+                        duration=result.duration or None,
+                        thumbnail=thumb,
+                        caption=caption,
+                    )
+                except (TelegramBadRequest, TelegramNetworkError) as url_exc:
+                    LOGGER.info(
+                        "Telegram URLInputFile failed (%s), falling back to RAM upload",
+                        url_exc,
+                    )
+                    result = await downloader.download(
+                        track, quality, allow_direct_url=False
+                    )
+                    thumb = (
+                        BufferedInputFile(result.thumbnail_bytes, filename="cover.jpg")
+                        if result.thumbnail_bytes
+                        else None
+                    )
+                    sent = await callback.message.answer_audio(
+                        audio=(
+                            BufferedInputFile(result.audio_bytes, filename=result.filename)
+                            if result.audio_bytes is not None
+                            else FSInputFile(result.file_path)
+                        ),
+                        title=track.title,
+                        performer=track.artist,
+                        duration=result.duration or None,
+                        thumbnail=thumb,
+                        caption=caption,
+                    )
+            elif result.audio_bytes is not None:
+                sent = await callback.message.answer_audio(
+                    audio=BufferedInputFile(result.audio_bytes, filename=result.filename),
+                    title=track.title,
+                    performer=track.artist,
+                    duration=result.duration or None,
+                    thumbnail=thumb,
+                    caption=caption,
+                )
+            else:
+                assert result.file_path is not None
+                sent = await callback.message.answer_audio(
+                    audio=FSInputFile(result.file_path),
+                    title=track.title,
+                    performer=track.artist,
+                    duration=result.duration or None,
+                    thumbnail=thumb,
+                    caption=caption,
+                )
+
             if sent.audio:
                 await storage.save_cached_audio(
                     track_key=track.key,
                     quality=quality,
                     file_id=sent.audio.file_id,
                     file_size=result.file_size,
+                    track=track,
                 )
             if status_msg:
                 try:
@@ -442,5 +507,5 @@ async def cb_download_track(
                     f"❌ Ошибка при отправке трека: {html.escape(str(exc))}"
                 )
         finally:
-            if result is not None:
+            if result is not None and result.temp_dir is not None:
                 shutil.rmtree(result.temp_dir, ignore_errors=True)

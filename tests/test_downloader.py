@@ -194,11 +194,9 @@ async def test_downloader_falls_back_from_youtube_to_hitmo(tmp_path: Path) -> No
     )
 
     async def fake_direct_mp3(
-        _track: Track, _quality: int, out_dir: Path
-    ) -> tuple[Path, int]:
-        mp3 = out_dir / "love_me_not.mp3"
-        mp3.write_bytes(b"ID3" + b"\x00" * 4096)
-        return mp3, 213
+        _track: Track, _quality: int, _pre_thumb: bytes | None = None
+    ) -> tuple[bytes, bytes | None, int]:
+        return b"ID3" + b"\x00" * 4096, None, 213
 
     with (
         patch.object(
@@ -211,13 +209,11 @@ async def test_downloader_falls_back_from_youtube_to_hitmo(tmp_path: Path) -> No
         patch.object(downloader, "_download_direct_mp3", side_effect=fake_direct_mp3),
     ):
         result = await downloader.download(yt_track, quality=192)
-        try:
-            assert result.used_fallback is True
-            assert result.fallback_provider == "hitmo"
-            assert result.duration == 213
-            assert result.file_path.exists()
-        finally:
-            shutil.rmtree(result.temp_dir, ignore_errors=True)
+        assert result.used_fallback is True
+        assert result.fallback_provider == "hitmo"
+        assert result.duration == 213
+        assert result.audio_bytes is not None
+        assert result.temp_dir is None
 
 
 @pytest.mark.asyncio

@@ -4,3 +4,4 @@ ytmusicapi>=1.8
 yt-dlp[default]>=2025.1
 static-ffmpeg>=2.7
 python-dotenv>=1.0
+mutagen>=1.47

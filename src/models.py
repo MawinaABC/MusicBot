@@ -17,15 +17,32 @@ QUALITY_LABELS: dict[int, str] = {
 
 PROVIDER_LABELS: dict[str, str] = {
     "hitmo": "Hitmo",
+    "muzofond": "Muzofond",
     "ytmusic": "YouTube Music",
     "soundcloud": "SoundCloud",
 }
+
+_FP_NOISE_RE = re.compile(
+    r"[\(\[](?:official\s*(?:audio|video|music\s*video|lyric\s*video)?|lyrics?|hd|4k|audio|visualizer)[\)\]]",
+    re.I,
+)
 
 
 def make_track_key(provider: str, raw_id: str) -> str:
     """Create a deterministic 12-char hex key safe for Telegram callback_data."""
     digest = hashlib.sha256(f"{provider}:{raw_id}".encode("utf-8")).hexdigest()
     return digest[:12]
+
+
+def make_track_fingerprint(artist: str, title: str, duration: int) -> str:
+    """Create a cross-provider fingerprint for reusing Telegram file_id across sources."""
+    clean_artist = re.sub(r"[^a-zа-яё0-9]+", "", artist.lower())
+    clean_title = re.sub(
+        r"[^a-zа-яё0-9]+", "", _FP_NOISE_RE.sub("", title).lower()
+    )
+    dur_bucket = max(0, int(duration)) // 10 if duration and duration > 0 else 0
+    raw = f"{clean_artist}|{clean_title}|{dur_bucket}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def format_duration(seconds: int | None) -> str:
@@ -80,6 +97,7 @@ class Track:
     url: str
     thumbnail_url: str | None = None
     album: str | None = None
+    extra_urls: tuple[str, ...] = ()
 
     @property
     def display_name(self) -> str:
@@ -90,11 +108,14 @@ class Track:
 
 @dataclass(frozen=True, slots=True)
 class DownloadResult:
-    file_path: Path
-    thumbnail_bytes: bytes | None
-    quality: int
-    file_size: int
-    duration: int
-    used_fallback: bool
-    temp_dir: Path
+    file_path: Path | None = None
+    audio_bytes: bytes | None = None
+    direct_url: str | None = None
+    filename: str = "track.mp3"
+    thumbnail_bytes: bytes | None = None
+    quality: int = 192
+    file_size: int = 0
+    duration: int = 0
+    used_fallback: bool = False
+    temp_dir: Path | None = None
     fallback_provider: str | None = None

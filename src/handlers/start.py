@@ -10,6 +10,7 @@ from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import CallbackQuery, Message
 
 from src.config import Settings
+from src.downloader import Downloader
 from src.keyboards import (
     build_quality_settings_keyboard,
     build_track_quality_keyboard,
@@ -44,6 +45,8 @@ async def cmd_start(
     command: CommandObject,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
+    bot_username: str | None = None,
 ) -> None:
     user_id = message.from_user.id if message.from_user else 0
     payload = (command.args or "").strip()
@@ -55,7 +58,9 @@ async def cmd_start(
             default_q = await storage.get_user_quality(
                 user_id, settings.default_quality
             )
-            cached = await storage.get_cached_qualities(track.key)
+            cached = await storage.get_cached_qualities_for_track(track)
+            if downloader is not None:
+                downloader.prefetch(track)
             await message.answer(
                 format_track_card(track, default_q, cached),
                 reply_markup=build_track_quality_keyboard(
@@ -66,8 +71,10 @@ async def cmd_start(
             )
             return
 
-    me = await message.bot.get_me()
-    bot_username = html.escape(me.username or "music_bot")
+    if not bot_username:
+        me = await message.bot.get_me()
+        bot_username = me.username or "music_bot"
+    bot_username = html.escape(bot_username)
     default_q = await storage.get_user_quality(user_id, settings.default_quality)
 
     text = (
@@ -84,9 +91,11 @@ async def cmd_start(
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message) -> None:
-    me = await message.bot.get_me()
-    bot_username = html.escape(me.username or "music_bot")
+async def cmd_help(message: Message, bot_username: str | None = None) -> None:
+    if not bot_username:
+        me = await message.bot.get_me()
+        bot_username = me.username or "music_bot"
+    bot_username = html.escape(bot_username)
     text = (
         "📖 <b>Как пользоваться ботом:</b>\n\n"
         "1. Отправь текстом название трека, исполнителя или связку <code>[название] [автор]</code>.\n"

@@ -63,6 +63,8 @@ def build_search_keyboard(
         rows.append(nav_row)
 
     if provider == "hitmo":
+        other_provider, other_label = "mz", "🔎 Искать в Muzofond"
+    elif provider == "muzofond":
         other_provider, other_label = "ytm", "🔎 Искать в YT Music"
     elif provider == "ytmusic":
         other_provider, other_label = "sc", "🔎 Искать в SoundCloud"

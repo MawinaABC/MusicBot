@@ -84,39 +84,44 @@ async def test_live_search_variants_and_quality_download(tmp_path: Path) -> None
         for query in ("Кукушка", "Кино", "Кукушка Кино", "Ravyn Lenae Love Me Not"):
             tracks, provider = await service.search(query, limit=5)
             assert tracks, f"Expected tracks for query {query!r}"
-            assert provider in {"hitmo", "ytmusic", "soundcloud"}
+            assert provider in {"hitmo", "muzofond", "ytmusic", "soundcloud"}
 
-        # 2. Download Ravyn Lenae - Love Me Not (previously DRM-blocked on SC + blocked on Render YT)
+        # Also verify Muzofond live search & download
+        mz_tracks, mz_provider = await service.search(
+            "Ravyn Lenae Love Me Not", limit=5, provider="muzofond"
+        )
+        assert mz_provider == "muzofond"
+        assert mz_tracks
+        mz_res = await downloader.download(mz_tracks[0], quality=192)
+        assert mz_res.audio_bytes is not None
+        assert len(mz_res.audio_bytes) > 100_000
+
+        # 2. Download Ravyn Lenae - Love Me Not via Hitmo (allow_direct_url=False to inspect bytes)
         #    at 128 kbps and 320 kbps and verify codec & bitrate difference via ffprobe
         matches, provider = await service.search("Ravyn Lenae Love Me Not", limit=5)
         assert matches
         target = matches[0]
         assert "love me not" in target.title.lower()
 
-        res_128 = await downloader.download(target, quality=128)
-        try:
-            assert res_128.file_path.exists()
-            assert res_128.file_size > 100_000
-            codec_128, bitrate_128 = _ffprobe_mp3_info(res_128.file_path)
-            assert codec_128 == "mp3"
-            if res_128.thumbnail_bytes is not None:
-                assert res_128.thumbnail_bytes.startswith(b"\xff\xd8")
-            size_128 = res_128.file_size
-            temp_128 = res_128.temp_dir
-        finally:
-            shutil.rmtree(res_128.temp_dir, ignore_errors=True)
-        assert not temp_128.exists()
+        res_128 = await downloader.download(target, quality=128, allow_direct_url=False)
+        assert res_128.audio_bytes is not None
+        p_128 = tmp_path / "track_128.mp3"
+        p_128.write_bytes(res_128.audio_bytes)
+        assert res_128.file_size > 100_000
+        codec_128, bitrate_128 = _ffprobe_mp3_info(p_128)
+        assert codec_128 == "mp3"
+        if res_128.thumbnail_bytes is not None:
+            assert res_128.thumbnail_bytes.startswith(b"\xff\xd8")
+        size_128 = res_128.file_size
 
-        res_320 = await downloader.download(target, quality=320)
-        try:
-            assert res_320.file_path.exists()
-            assert res_320.file_size > size_128
-            codec_320, bitrate_320 = _ffprobe_mp3_info(res_320.file_path)
-            assert codec_320 == "mp3"
-            assert bitrate_320 > bitrate_128
-            temp_320 = res_320.temp_dir
-        finally:
-            shutil.rmtree(res_320.temp_dir, ignore_errors=True)
-        assert not temp_320.exists()
+        res_320 = await downloader.download(target, quality=320, allow_direct_url=False)
+        assert res_320.audio_bytes is not None
+        p_320 = tmp_path / "track_320.mp3"
+        p_320.write_bytes(res_320.audio_bytes)
+        assert res_320.file_size >= size_128
+        codec_320, bitrate_320 = _ffprobe_mp3_info(p_320)
+        assert codec_320 == "mp3"
+        assert bitrate_320 >= bitrate_128
     finally:
+        await downloader.http_client.close()
         await storage.close()

@@ -1,4 +1,4 @@
-"""Async audio downloader supporting direct Hitmo MP3, yt-dlp, and strict fallbacks."""
+"""Async audio downloader: URLInputFile fast-path, zero-transcode RAM, piped ffmpeg, prefetch."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ import logging
 import re
 import shutil
 import tempfile
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
@@ -16,9 +19,12 @@ from src.config import Settings
 from src.ffmpeg_utils import (
     ensure_ffmpeg,
     get_audio_duration,
+    inspect_mp3_bytes,
     prepare_telegram_thumbnail,
-    transcode_mp3,
+    tag_mp3_bytes,
+    transcode_mp3_bytes,
 )
+from src.http_client import DEFAULT_HEADERS, HttpClient
 from src.models import (
     ALLOWED_QUALITIES,
     DownloadResult,
@@ -26,18 +32,12 @@ from src.models import (
     sanitize_filename,
 )
 from src.providers.hitmo import HITMO_BASE_URL, HitmoProvider
+from src.providers.muzofond import MUZOFOND_BASE_URL, MuzofondProvider
 from src.providers.soundcloud import SoundCloudProvider
 
 LOGGER = logging.getLogger(__name__)
 
-_HTTP_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    ),
-    "Referer": f"{HITMO_BASE_URL}/",
-}
+_MAX_TELEGRAM_URL_BYTES = 19 * 1024 * 1024  # Telegram URL download limit is 20 MB
 
 _UNWANTED_VARIANT_WORDS: tuple[str, ...] = (
     "mashup",
@@ -89,6 +89,71 @@ class _YtdlpLogger:
         LOGGER.debug("yt-dlp error: %s", msg)
 
 
+@dataclass(slots=True)
+class _PrefetchEntry:
+    audio_bytes: bytes
+    thumbnail_bytes: bytes | None
+    created_at: float
+
+
+class PrefetchCache:
+    """Bounded in-memory LRU cache for speculative prefetching (safe for 512 MB RAM)."""
+
+    def __init__(
+        self,
+        max_entries: int = 3,
+        max_total_bytes: int = 25 * 1024 * 1024,
+        ttl_sec: float = 90.0,
+    ) -> None:
+        self.max_entries = max(1, max_entries)
+        self.max_total_bytes = max(1, max_total_bytes)
+        self.ttl_sec = max(0.05, ttl_sec)
+        self._entries: OrderedDict[str, _PrefetchEntry] = OrderedDict()
+        self._total_bytes = 0
+
+    def _evict_expired(self) -> None:
+        now = time.monotonic()
+        expired = [
+            k
+            for k, v in self._entries.items()
+            if (now - v.created_at) > self.ttl_sec
+        ]
+        for k in expired:
+            removed = self._entries.pop(k)
+            self._total_bytes -= len(removed.audio_bytes)
+
+    def get(self, key: str) -> tuple[bytes, bytes | None] | None:
+        self._evict_expired()
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        self._entries.move_to_end(key)
+        return entry.audio_bytes, entry.thumbnail_bytes
+
+    def put(self, key: str, audio_bytes: bytes, thumbnail_bytes: bytes | None) -> None:
+        self._evict_expired()
+        size = len(audio_bytes)
+        if size > self.max_total_bytes:
+            return
+        if key in self._entries:
+            old = self._entries.pop(key)
+            self._total_bytes -= len(old.audio_bytes)
+
+        while (
+            len(self._entries) >= self.max_entries
+            or (self._total_bytes + size) > self.max_total_bytes
+        ) and self._entries:
+            _k, removed = self._entries.popitem(last=False)
+            self._total_bytes -= len(removed.audio_bytes)
+
+        self._entries[key] = _PrefetchEntry(
+            audio_bytes=audio_bytes,
+            thumbnail_bytes=thumbnail_bytes,
+            created_at=time.monotonic(),
+        )
+        self._total_bytes += size
+
+
 def normalize_download_url(track: Track) -> str:
     """Prefer www.youtube.com/watch URLs over music.youtube.com for yt-dlp."""
     url = track.url.strip()
@@ -131,11 +196,9 @@ def select_matching_candidates(track: Track, candidates: list[Track]) -> list[Tr
         cand_tokens = _tokenize(cand_full_text)
         cand_compact = _compact(cand_full_text)
 
-        # 1. Hard-reject 30s Go+ previews when original track > 60s.
         if track.duration > 60 and 0 < cand.duration <= 32:
             continue
 
-        # 2. Hard-reject wild duration mismatches (loops, 1-hour videos, wrong tracks).
         if track.duration > 0 and cand.duration > 0:
             dur_diff = abs(cand.duration - track.duration)
             if dur_diff > 35:
@@ -143,14 +206,12 @@ def select_matching_candidates(track: Track, candidates: list[Track]) -> list[Tr
         else:
             dur_diff = 20
 
-        # 3. Hard-reject slowed/reverb/mashup/cover/remix/instrumental unless requested.
         if any(
             bad_word in cand_title_lower and bad_word not in target_title_lower
             for bad_word in _UNWANTED_VARIANT_WORDS
         ):
             continue
 
-        # 4. Require strong title match.
         title_overlap = len(target_title_tokens & cand_tokens) / max(
             1, len(target_title_tokens)
         )
@@ -160,7 +221,6 @@ def select_matching_candidates(track: Track, candidates: list[Track]) -> list[Tr
         if title_overlap < 0.6 and not title_substring:
             continue
 
-        # 5. Require artist match when artist is known.
         artist_overlap = 1.0
         if has_known_artist:
             artist_overlap = len(target_artist_tokens & cand_tokens) / max(
@@ -184,12 +244,22 @@ class Downloader:
         settings: Settings,
         soundcloud: SoundCloudProvider,
         hitmo: HitmoProvider | None = None,
+        muzofond: MuzofondProvider | None = None,
+        http_client: HttpClient | None = None,
     ) -> None:
         self.settings = settings
+        self.http_client = http_client or HttpClient()
         self.soundcloud = soundcloud
-        self.hitmo = hitmo or HitmoProvider(proxy_url=settings.proxy_url)
+        self.hitmo = hitmo or HitmoProvider(
+            proxy_url=settings.proxy_url, http_client=self.http_client
+        )
+        self.muzofond = muzofond or MuzofondProvider(
+            proxy_url=settings.proxy_url, http_client=self.http_client
+        )
         self._semaphore = asyncio.Semaphore(3)
         self._track_locks: dict[tuple[str, int], asyncio.Lock] = {}
+        self.prefetch_cache = PrefetchCache()
+        self._inflight_prefetch: dict[str, asyncio.Task[None]] = {}
 
     def get_track_lock(self, track_key: str, quality: int) -> asyncio.Lock:
         pair = (track_key, quality)
@@ -199,52 +269,165 @@ class Downloader:
             self._track_locks[pair] = lock
         return lock
 
-    async def _download_direct_mp3(
-        self, track: Track, quality: int, out_dir: Path
-    ) -> tuple[Path, int]:
-        """Download direct MP3 stream (Hitmo) and transcode to exact requested bitrate."""
-        raw_path = out_dir / "source.mp3"
-        safe_stem = sanitize_filename(f"{track.artist} - {track.title}")
-        final_path = out_dir / f"{safe_stem}.mp3"
+    @staticmethod
+    def _headers_for_provider(provider: str) -> dict[str, str]:
+        if provider == "muzofond":
+            return {**DEFAULT_HEADERS, "Referer": f"{MUZOFOND_BASE_URL}/"}
+        if provider == "hitmo":
+            return {**DEFAULT_HEADERS, "Referer": f"{HITMO_BASE_URL}/"}
+        return dict(DEFAULT_HEADERS)
 
+    @staticmethod
+    def _candidate_urls(track: Track) -> list[str]:
+        urls = [track.url]
+        for u in track.extra_urls:
+            if u and u not in urls:
+                urls.append(u)
+        return urls[:3]
+
+    async def _fetch_raw_audio_bytes(self, track: Track) -> bytes:
+        """Download raw MP3 bytes into RAM using the shared connection pool."""
+        headers = self._headers_for_provider(track.provider)
+        session = self.http_client.get_session()
         max_raw_bytes = max(self.settings.max_file_size_bytes * 2, 80 * 1024 * 1024)
-        timeout = aiohttp.ClientTimeout(total=60)
+        timeout = aiohttp.ClientTimeout(total=45)
+        last_exc: Exception | None = None
 
-        async with aiohttp.ClientSession(
-            timeout=timeout, headers=_HTTP_HEADERS
-        ) as session:
-            async with session.get(
-                track.url, proxy=self.settings.proxy_url, allow_redirects=True
-            ) as resp:
-                if resp.status != 200:
-                    raise DownloadError(f"Direct MP3 HTTP {resp.status}")
-                content_type = (resp.headers.get("Content-Type") or "").lower()
-                if "text/html" in content_type:
-                    raise DownloadError("Direct MP3 URL returned HTML instead of audio.")
+        for url in self._candidate_urls(track):
+            try:
+                async with session.get(
+                    url,
+                    headers=headers,
+                    proxy=self.settings.proxy_url,
+                    allow_redirects=True,
+                    timeout=timeout,
+                ) as resp:
+                    if resp.status != 200:
+                        raise DownloadError(f"Direct MP3 HTTP {resp.status}")
+                    ct = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ct:
+                        raise DownloadError("Direct MP3 URL returned HTML instead of audio.")
 
-                total = 0
-                with raw_path.open("wb") as handle:
+                    buf = bytearray()
                     async for chunk in resp.content.iter_chunked(65536):
-                        total += len(chunk)
-                        if total > max_raw_bytes:
+                        buf.extend(chunk)
+                        if len(buf) > max_raw_bytes:
                             raise TrackTooLargeError(
                                 f"Исходный файл слишком большой (лимит {self.settings.max_file_size_mb} МБ)."
                             )
-                        handle.write(chunk)
+                    if len(buf) < 10_000:
+                        raise DownloadError("Downloaded audio file is unexpectedly small.")
+                    return bytes(buf)
+            except TrackTooLargeError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
 
-        if total < 10_000:
-            raise DownloadError("Downloaded audio file is unexpectedly small.")
+        raise DownloadError(str(last_exc or "Failed to download MP3 stream."))
 
-        await transcode_mp3(
-            input_path=raw_path,
-            output_path=final_path,
-            quality=quality,
-            title=track.title,
-            artist=track.artist,
-        )
-        raw_path.unlink(missing_ok=True)
-        actual_duration = await get_audio_duration(final_path)
-        return final_path, (actual_duration or track.duration)
+    async def _try_resolve_direct_url(
+        self, track: Track, quality: int
+    ) -> tuple[str, int] | None:
+        """Resolve a public Hitmo CDN MP3 URL suitable for Telegram URLInputFile."""
+        if track.provider != "hitmo":
+            return None
+
+        session = self.http_client.get_session()
+        headers = self._headers_for_provider("hitmo")
+        timeout = aiohttp.ClientTimeout(total=4.0)
+        candidates: list[tuple[str, int, float]] = []
+
+        for url in self._candidate_urls(track):
+            try:
+                async with session.head(
+                    url,
+                    headers=headers,
+                    proxy=self.settings.proxy_url,
+                    allow_redirects=True,
+                    timeout=timeout,
+                ) as resp:
+                    if resp.status != 200:
+                        continue
+                    ct = (resp.headers.get("Content-Type") or "").lower()
+                    if "audio" not in ct and "octet-stream" not in ct:
+                        continue
+                    final_url = str(resp.url)
+                    size = int(resp.headers.get("Content-Length") or 0)
+                    if size <= 0 or size > _MAX_TELEGRAM_URL_BYTES:
+                        continue
+                    est_kbps = (
+                        (size * 8.0) / (track.duration * 1000.0)
+                        if track.duration > 0
+                        else float(quality)
+                    )
+                    # Only use URLInputFile directly if no downsampling is required.
+                    if est_kbps <= quality + 45:
+                        candidates.append((final_url, size, abs(est_kbps - quality)))
+            except Exception:  # noqa: BLE001
+                continue
+
+        if not candidates:
+            return None
+        best_url, best_size, _diff = min(candidates, key=lambda c: c[2])
+        return best_url, best_size
+
+    async def _prefetch_worker(self, track: Track) -> None:
+        try:
+            audio_task = asyncio.create_task(self._fetch_raw_audio_bytes(track))
+            thumb_task = asyncio.create_task(self._fetch_thumbnail(track.thumbnail_url))
+            audio_bytes, thumb_bytes = await asyncio.gather(
+                audio_task, thumb_task, return_exceptions=True
+            )
+            if isinstance(audio_bytes, bytes) and len(audio_bytes) >= 10_000:
+                thumb = thumb_bytes if isinstance(thumb_bytes, bytes) else None
+                self.prefetch_cache.put(track.key, audio_bytes, thumb)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._inflight_prefetch.pop(track.key, None)
+
+    def prefetch(self, track: Track) -> None:
+        """Start non-blocking background prefetch while user picks MP3 quality."""
+        if track.provider not in {"hitmo", "muzofond"}:
+            return
+        if track.duration and track.duration > self.settings.max_duration_sec:
+            return
+        if self.prefetch_cache.get(track.key) is not None:
+            return
+        if track.key in self._inflight_prefetch:
+            return
+        try:
+            task = asyncio.create_task(
+                self._prefetch_worker(track), name=f"prefetch_{track.key}"
+            )
+            self._inflight_prefetch[track.key] = task
+        except RuntimeError:
+            pass
+
+    async def _download_direct_mp3(
+        self, track: Track, quality: int, pre_thumb: bytes | None = None
+    ) -> tuple[bytes, bytes | None, int]:
+        """Get MP3 bytes in RAM, skipping ffmpeg unless downsampling is genuinely needed."""
+        cached = self.prefetch_cache.get(track.key)
+        if cached is not None:
+            raw_bytes, cached_thumb = cached
+            thumb = pre_thumb if pre_thumb is not None else cached_thumb
+        else:
+            raw_bytes = await self._fetch_raw_audio_bytes(track)
+            thumb = pre_thumb
+
+        actual_dur, bitrate_kbps = inspect_mp3_bytes(raw_bytes)
+        if bitrate_kbps == 0 or bitrate_kbps <= quality + 40:
+            # Zero-transcode path: tag in memory (~2ms, 0% ffmpeg CPU!)
+            final_bytes = tag_mp3_bytes(raw_bytes, title=track.title, artist=track.artist)
+        else:
+            # Real downsampling requested (e.g. 320 -> 128 kbps): fast piped transcode
+            final_bytes = await transcode_mp3_bytes(
+                raw_bytes, quality=quality, title=track.title, artist=track.artist
+            )
+            actual_dur, _ = inspect_mp3_bytes(final_bytes)
+
+        return final_bytes, thumb, (actual_dur or track.duration)
 
     def _download_sync(self, track: Track, quality: int, out_dir: Path) -> Path:
         ffmpeg_dir = ensure_ffmpeg()
@@ -293,35 +476,36 @@ class Downloader:
         if not url:
             return None
         try:
-            timeout = aiohttp.ClientTimeout(total=12)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        raw = await resp.read()
-                        return await prepare_telegram_thumbnail(raw)
+            session = self.http_client.get_session()
+            timeout = aiohttp.ClientTimeout(total=8)
+            async with session.get(url, timeout=timeout) as resp:
+                if resp.status == 200:
+                    raw = await resp.read()
+                    return await prepare_telegram_thumbnail(raw)
         except Exception as exc:  # noqa: BLE001
             LOGGER.debug("Failed to fetch thumbnail %s: %s", url, exc)
         return None
 
-    async def _download_via_hitmo_fallback(
-        self, track: Track, quality: int, temp_dir: Path
-    ) -> tuple[Path, int] | None:
+    async def _download_via_direct_provider_fallback(
+        self, track: Track, quality: int, provider_name: str
+    ) -> tuple[bytes, int] | None:
+        engine = self.hitmo if provider_name == "hitmo" else self.muzofond
         query = f"{track.artist} {track.title}".strip()
         try:
-            found = await self.hitmo.search(query, limit=12)
+            found = await asyncio.wait_for(engine.search(query, limit=12), timeout=5.0)
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("Hitmo fallback search failed for %r: %s", query, exc)
+            LOGGER.warning("%s fallback search failed for %r: %s", provider_name, query, exc)
             return None
 
         matches = select_matching_candidates(track, found)
         for idx, cand in enumerate(matches[:2]):
-            attempt_dir = temp_dir / f"hm_{idx}"
-            attempt_dir.mkdir(parents=True, exist_ok=True)
             try:
-                return await self._download_direct_mp3(cand, quality, attempt_dir)
+                audio_bytes, _thumb, dur = await self._download_direct_mp3(cand, quality)
+                return audio_bytes, dur
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning(
-                    "Hitmo fallback candidate #%d (%s) failed: %s",
+                    "%s fallback candidate #%d (%s) failed: %s",
+                    provider_name,
                     idx + 1,
                     cand.url,
                     exc,
@@ -371,7 +555,9 @@ class Downloader:
 
         raise DownloadError(f"SoundCloud fallback failed: {last_error}")
 
-    async def download(self, track: Track, quality: int) -> DownloadResult:
+    async def download(
+        self, track: Track, quality: int, allow_direct_url: bool = True
+    ) -> DownloadResult:
         if quality not in ALLOWED_QUALITIES:
             quality = self.settings.default_quality
 
@@ -381,64 +567,146 @@ class Downloader:
                 f"Трек слишком длинный (лимит {max_min} мин)."
             )
 
-        temp_dir = Path(tempfile.mkdtemp(prefix="musicbot_"))
+        filename = f"{sanitize_filename(f'{track.artist} - {track.title}')}.mp3"
         used_fallback = False
         fallback_provider: str | None = None
         final_duration = track.duration
+
+        # 1. Fast direct-MP3 providers (Hitmo / Muzofond) -> RAM / URLInputFile (no temp dir!)
+        if track.provider in {"hitmo", "muzofond"}:
+            async with self._semaphore:
+                prefetched = self.prefetch_cache.get(track.key)
+
+                # URLInputFile fast-path for Hitmo when not already prefetched into RAM
+                if (
+                    allow_direct_url
+                    and track.provider == "hitmo"
+                    and prefetched is None
+                ):
+                    resolved, thumb = await asyncio.gather(
+                        self._try_resolve_direct_url(track, quality),
+                        self._fetch_thumbnail(track.thumbnail_url),
+                    )
+                    if resolved is not None:
+                        cdn_url, est_size = resolved
+                        return DownloadResult(
+                            direct_url=cdn_url,
+                            filename=filename,
+                            thumbnail_bytes=thumb,
+                            quality=quality,
+                            file_size=est_size,
+                            duration=final_duration,
+                            used_fallback=False,
+                        )
+
+                thumb_task = (
+                    asyncio.create_task(self._fetch_thumbnail(track.thumbnail_url))
+                    if prefetched is None
+                    else None
+                )
+                try:
+                    audio_bytes, thumb_bytes, final_duration = (
+                        await self._download_direct_mp3(track, quality)
+                    )
+                    if thumb_task is not None:
+                        thumb_bytes = await thumb_task
+                except TrackTooLargeError:
+                    if thumb_task is not None:
+                        thumb_task.cancel()
+                    raise
+                except Exception as exc:
+                    if thumb_task is not None:
+                        thumb_task.cancel()
+                    raise DownloadError(str(exc)) from exc
+
+                file_size = len(audio_bytes)
+                if file_size > self.settings.max_file_size_bytes:
+                    raise TrackTooLargeError(
+                        f"Файл получился {file_size / (1024 * 1024):.1f} МБ "
+                        f"(лимит Telegram {self.settings.max_file_size_mb} МБ). "
+                        f"Попробуйте качество 128 kbps."
+                    )
+
+                return DownloadResult(
+                    audio_bytes=audio_bytes,
+                    filename=filename,
+                    thumbnail_bytes=thumb_bytes,
+                    quality=quality,
+                    file_size=file_size,
+                    duration=final_duration,
+                    used_fallback=False,
+                )
+
+        # 2. yt-dlp providers (YouTube Music / SoundCloud) with Hitmo -> Muzofond -> SC fallback
+        temp_dir = Path(tempfile.mkdtemp(prefix="musicbot_"))
+        file_path: Path | None = None
+        audio_bytes_fb: bytes | None = None
 
         try:
             async with self._semaphore:
                 thumb_task = asyncio.create_task(
                     self._fetch_thumbnail(track.thumbnail_url)
                 )
-                if track.provider == "hitmo":
-                    try:
-                        file_path, final_duration = await self._download_direct_mp3(
-                            track, quality, temp_dir
-                        )
-                    except TrackTooLargeError:
+                try:
+                    file_path = await asyncio.to_thread(
+                        self._download_sync, track, quality, temp_dir
+                    )
+                except Exception as primary_exc:
+                    if track.provider != "ytmusic":
                         thumb_task.cancel()
-                        raise
-                    except Exception as exc:
-                        thumb_task.cancel()
-                        raise DownloadError(str(exc)) from exc
-                else:
-                    try:
-                        file_path = await asyncio.to_thread(
-                            self._download_sync, track, quality, temp_dir
-                        )
-                    except Exception as primary_exc:
-                        if track.provider != "ytmusic":
-                            thumb_task.cancel()
-                            raise DownloadError(str(primary_exc)) from primary_exc
+                        raise DownloadError(str(primary_exc)) from primary_exc
 
-                        LOGGER.warning(
-                            "Primary YouTube download failed for %s (%s), trying Hitmo/SoundCloud fallback",
-                            track.raw_id,
-                            primary_exc,
+                    LOGGER.warning(
+                        "Primary YouTube download failed for %s (%s), trying Hitmo/Muzofond/SC fallback",
+                        track.raw_id,
+                        primary_exc,
+                    )
+                    for fb_name in ("hitmo", "muzofond"):
+                        fb_res = await self._download_via_direct_provider_fallback(
+                            track, quality, fb_name
                         )
-                        hm_res = await self._download_via_hitmo_fallback(
-                            track, quality, temp_dir
-                        )
-                        if hm_res is not None:
-                            file_path, final_duration = hm_res
+                        if fb_res is not None:
+                            audio_bytes_fb, final_duration = fb_res
                             used_fallback = True
-                            fallback_provider = "hitmo"
-                        else:
-                            try:
-                                file_path, final_duration = (
-                                    await self._download_via_soundcloud_fallback(
-                                        track, quality, temp_dir
-                                    )
+                            fallback_provider = fb_name
+                            break
+
+                    if audio_bytes_fb is None:
+                        try:
+                            file_path, final_duration = (
+                                await self._download_via_soundcloud_fallback(
+                                    track, quality, temp_dir
                                 )
-                                used_fallback = True
-                                fallback_provider = "soundcloud"
-                            except Exception as fb_exc:
-                                thumb_task.cancel()
-                                raise DownloadError(str(fb_exc)) from fb_exc
+                            )
+                            used_fallback = True
+                            fallback_provider = "soundcloud"
+                        except Exception as fb_exc:
+                            thumb_task.cancel()
+                            raise DownloadError(str(fb_exc)) from fb_exc
 
                 thumbnail_bytes = await thumb_task
 
+            if audio_bytes_fb is not None:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                file_size = len(audio_bytes_fb)
+                if file_size > self.settings.max_file_size_bytes:
+                    raise TrackTooLargeError(
+                        f"Файл получился {file_size / (1024 * 1024):.1f} МБ "
+                        f"(лимит Telegram {self.settings.max_file_size_mb} МБ). "
+                        f"Попробуйте качество 128 kbps."
+                    )
+                return DownloadResult(
+                    audio_bytes=audio_bytes_fb,
+                    filename=filename,
+                    thumbnail_bytes=thumbnail_bytes,
+                    quality=quality,
+                    file_size=file_size,
+                    duration=final_duration,
+                    used_fallback=used_fallback,
+                    fallback_provider=fallback_provider,
+                )
+
+            assert file_path is not None
             file_size = file_path.stat().st_size
             if file_size > self.settings.max_file_size_bytes:
                 raise TrackTooLargeError(
@@ -449,6 +717,7 @@ class Downloader:
 
             return DownloadResult(
                 file_path=file_path,
+                filename=filename,
                 thumbnail_bytes=thumbnail_bytes,
                 quality=quality,
                 file_size=file_size,

@@ -10,6 +10,7 @@ from urllib.parse import urljoin
 
 import aiohttp
 
+from src.http_client import HttpClient
 from src.models import Track, make_track_key, parse_duration
 from src.providers.base import MusicProvider
 
@@ -36,10 +37,10 @@ _DUR_RE = re.compile(r'class="track__fulltime">\s*([0-9:]+)\s*<')
 def parse_hitmo_html(
     page_html: str, base_url: str = HITMO_BASE_URL, limit: int = 24
 ) -> list[Track]:
-    """Parse Hitmo search results HTML into deduplicated Track instances."""
+    """Parse Hitmo search results HTML into deduplicated Track instances with variant URLs."""
     tracks: list[Track] = []
     seen_ids: set[str] = set()
-    seen_fingerprints: set[tuple[str, str, int]] = set()
+    fp_to_idx: dict[tuple[str, str, int], int] = {}
 
     for meta_raw, body in _ITEM_RE.findall(page_html):
         try:
@@ -57,23 +58,41 @@ def parse_hitmo_html(
         raw_id = str(meta.get("id") or full_url).strip()
         if raw_id in seen_ids:
             continue
+        seen_ids.add(raw_id)
 
         dur_match = _DUR_RE.search(body)
         duration = parse_duration(dur_match.group(1)) if dur_match else 0
 
-        # Deduplicate identical artist+title+~duration entries returned by Hitmo.
+        # Group identical artist+title+~duration entries, keeping up to 2 alternate bitrate URLs.
         fp = (artist.lower(), title.lower(), duration // 3)
-        if fp in seen_fingerprints:
+        if fp in fp_to_idx:
+            existing_idx = fp_to_idx[fp]
+            existing = tracks[existing_idx]
+            if (
+                full_url != existing.url
+                and full_url not in existing.extra_urls
+                and len(existing.extra_urls) < 2
+            ):
+                tracks[existing_idx] = Track(
+                    key=existing.key,
+                    raw_id=existing.raw_id,
+                    provider=existing.provider,
+                    title=existing.title,
+                    artist=existing.artist,
+                    duration=existing.duration,
+                    url=existing.url,
+                    thumbnail_url=existing.thumbnail_url,
+                    album=existing.album,
+                    extra_urls=(*existing.extra_urls, full_url),
+                )
             continue
-
-        seen_ids.add(raw_id)
-        seen_fingerprints.add(fp)
 
         raw_img = str(meta.get("img") or "").strip()
         thumbnail_url: str | None = None
         if raw_img and "no-cover" not in raw_img.lower():
             thumbnail_url = urljoin(base_url, raw_img)
 
+        fp_to_idx[fp] = len(tracks)
         tracks.append(
             Track(
                 key=make_track_key("hitmo", raw_id),
@@ -96,20 +115,37 @@ class HitmoProvider(MusicProvider):
     name = "hitmo"
 
     def __init__(
-        self, proxy_url: str | None = None, base_url: str = HITMO_BASE_URL
+        self,
+        proxy_url: str | None = None,
+        base_url: str = HITMO_BASE_URL,
+        http_client: HttpClient | None = None,
     ) -> None:
         self._proxy_url = proxy_url
         self._base_url = base_url.rstrip("/")
+        self._http_client = http_client
 
     async def search(self, query: str, limit: int = 24) -> list[Track]:
-        timeout = aiohttp.ClientTimeout(total=15)
-        async with aiohttp.ClientSession(timeout=timeout, headers=_HEADERS) as session:
+        timeout = aiohttp.ClientTimeout(total=8)
+        if self._http_client is not None:
+            session = self._http_client.get_session()
             async with session.get(
                 f"{self._base_url}/search",
                 params={"q": query},
+                headers=_HEADERS,
                 proxy=self._proxy_url,
+                timeout=timeout,
             ) as resp:
                 if resp.status != 200:
                     raise RuntimeError(f"Hitmo search HTTP {resp.status}")
                 page_html = await resp.text()
+        else:
+            async with aiohttp.ClientSession(timeout=timeout, headers=_HEADERS) as session:
+                async with session.get(
+                    f"{self._base_url}/search",
+                    params={"q": query},
+                    proxy=self._proxy_url,
+                ) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"Hitmo search HTTP {resp.status}")
+                    page_html = await resp.text()
         return parse_hitmo_html(page_html, base_url=self._base_url, limit=limit)
