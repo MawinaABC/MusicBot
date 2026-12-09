@@ -213,6 +213,7 @@ async def cb_switch_provider(
         "mz": "muzofond",
         "ytm": "ytmusic",
         "sc": "soundcloud",
+        "au": "audius",
     }
     target_provider = provider_map.get(target_short, "hitmo")
 

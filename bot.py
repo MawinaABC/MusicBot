@@ -46,7 +46,9 @@ async def main() -> None:
         soundcloud=music_service.soundcloud,
         hitmo=music_service.hitmo,
         muzofond=music_service.muzofond,
+        audius=music_service.audius,
         http_client=http_client,
+        cooldown=music_service.cooldown,
     )
     keep_alive = KeepAliveTask(
         base_url=settings.keep_alive_url,

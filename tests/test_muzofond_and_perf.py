@@ -17,7 +17,7 @@ from aiogram.types import BufferedInputFile, URLInputFile
 from mutagen.id3 import ID3
 
 from src.config import Settings
-from src.downloader import PrefetchCache
+from src.downloader import Downloader, PrefetchCache
 from src.ffmpeg_utils import (
     inspect_mp3_bytes,
     is_telegram_ready_jpeg,
@@ -26,6 +26,8 @@ from src.ffmpeg_utils import (
 )
 from src.handlers.search import cb_download_track
 from src.models import DownloadResult, Track, make_track_key
+from src.music_service import MusicService, ProviderCooldown
+from src.providers.audius import parse_audius_tracks
 from src.providers.muzofond import parse_muzofond_html
 from src.storage import Storage
 
@@ -267,3 +269,128 @@ async def test_cb_download_track_url_input_file_and_ram_fallback(tmp_path: Path)
         status_msg.delete.assert_awaited_once()
     finally:
         await storage.close()
+
+
+def test_parse_audius_tracks_filters_gated_and_parses_artwork() -> None:
+    payload = {
+        "data": [
+            {
+                "id": "rG179",
+                "title": "Eminem - Lose Yourself (San Holo Remix)",
+                "duration": 241,
+                "is_stream_gated": False,
+                "user": {"name": "San Holo"},
+                "artwork": {"480x480": "https://cdn.audius.co/art.jpg"},
+            },
+            {
+                "id": "gated1",
+                "title": "Gated Track",
+                "duration": 180,
+                "is_stream_gated": True,
+                "user": {"name": "Artist"},
+            },
+        ]
+    }
+    tracks = parse_audius_tracks(payload)
+    assert len(tracks) == 1
+    assert tracks[0].provider == "audius"
+    assert tracks[0].artist == "San Holo"
+    assert tracks[0].duration == 241
+    assert tracks[0].thumbnail_url == "https://cdn.audius.co/art.jpg"
+    assert "/v1/tracks/rG179/stream" in tracks[0].url
+
+
+@pytest.mark.asyncio
+async def test_provider_cooldown_skips_403_and_clears_on_explicit_success(
+    tmp_path: Path,
+) -> None:
+    storage = Storage(tmp_path / "cd.db")
+    await storage.init()
+    try:
+        service = MusicService(storage=storage)
+        hm_search = AsyncMock(side_effect=RuntimeError("Hitmo search HTTP 403"))
+        mz_search = AsyncMock(side_effect=RuntimeError("Muzofond search HTTP 403"))
+        yt_search = AsyncMock(return_value=[])
+        sc_search = AsyncMock(return_value=[])
+        au_track = Track(
+            key=make_track_key("audius", "a1"),
+            raw_id="a1",
+            provider="audius",
+            title="Test",
+            artist="Artist",
+            duration=180,
+            url="https://api.audius.co/v1/tracks/a1/stream",
+        )
+        au_search = AsyncMock(return_value=[au_track])
+
+        service.hitmo.search = hm_search  # type: ignore[method-assign]
+        service.muzofond.search = mz_search  # type: ignore[method-assign]
+        service.ytmusic.search = yt_search  # type: ignore[method-assign]
+        service.soundcloud.search = sc_search  # type: ignore[method-assign]
+        service.audius.search = au_search  # type: ignore[method-assign]
+
+        tracks1, prov1 = await service.search("Eminem", limit=5)
+        assert prov1 == "audius"
+        assert tracks1 == [au_track]
+        assert service.cooldown.is_blocked("hitmo")
+        assert service.cooldown.is_blocked("muzofond")
+
+        # Second auto search must skip hitmo & muzofond in 0ms!
+        hm_search.reset_mock()
+        mz_search.reset_mock()
+        tracks2, prov2 = await service.search("Eminem", limit=5)
+        assert prov2 == "audius"
+        hm_search.assert_not_awaited()
+        mz_search.assert_not_awaited()
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_downloader_preserves_native_m4a_without_mp3_transcode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path / "m4a.db")
+    sc_provider = MagicMock()
+    downloader = Downloader(settings=settings, soundcloud=sc_provider)
+
+    sc_track = Track(
+        key=make_track_key("soundcloud", "999"),
+        raw_id="999",
+        provider="soundcloud",
+        title="Stress Relief",
+        artist="late night drive home",
+        duration=205,
+        url="https://soundcloud.com/latenightdrivehome/stress-relief",
+    )
+
+    class FakeYDL:
+        def __init__(self, opts: dict) -> None:
+            self.opts = opts
+
+        def __enter__(self) -> FakeYDL:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            pass
+
+        def download(self, _urls: list[str]) -> None:
+            out = Path(self.opts["outtmpl"].replace(".%(ext)s", ".m4a"))
+            out.write_bytes(b"ftypM4A " + b"\x00" * 4096)
+
+    monkeypatch.setattr("src.downloader.yt_dlp.YoutubeDL", FakeYDL)
+    monkeypatch.setattr("src.downloader.ensure_ffmpeg", lambda: str(tmp_path))
+
+    try:
+        result = await downloader.download(sc_track, quality=192)
+        try:
+            assert result.file_path is not None
+            assert result.file_path.suffix == ".m4a"
+            assert result.filename.endswith(".m4a")
+        finally:
+            if result.temp_dir is not None:
+                import shutil
+
+                shutil.rmtree(result.temp_dir, ignore_errors=True)
+    finally:
+        await downloader.http_client.close()

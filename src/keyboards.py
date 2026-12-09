@@ -68,6 +68,8 @@ def build_search_keyboard(
         other_provider, other_label = "ytm", "🔎 Искать в YT Music"
     elif provider == "ytmusic":
         other_provider, other_label = "sc", "🔎 Искать в SoundCloud"
+    elif provider == "soundcloud":
+        other_provider, other_label = "au", "🔎 Искать в Audius"
     else:
         other_provider, other_label = "hm", "🔎 Искать в Hitmo"
 

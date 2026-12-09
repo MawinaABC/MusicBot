@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 import shutil
+import subprocess
 import tempfile
 import time
 from collections import OrderedDict
@@ -31,6 +32,8 @@ from src.models import (
     Track,
     sanitize_filename,
 )
+from src.music_service import ProviderCooldown
+from src.providers.audius import AudiusProvider
 from src.providers.hitmo import HITMO_BASE_URL, HitmoProvider
 from src.providers.muzofond import MUZOFOND_BASE_URL, MuzofondProvider
 from src.providers.soundcloud import SoundCloudProvider
@@ -245,15 +248,21 @@ class Downloader:
         soundcloud: SoundCloudProvider,
         hitmo: HitmoProvider | None = None,
         muzofond: MuzofondProvider | None = None,
+        audius: AudiusProvider | None = None,
         http_client: HttpClient | None = None,
+        cooldown: ProviderCooldown | None = None,
     ) -> None:
         self.settings = settings
         self.http_client = http_client or HttpClient()
+        self.cooldown = cooldown or ProviderCooldown()
         self.soundcloud = soundcloud
         self.hitmo = hitmo or HitmoProvider(
             proxy_url=settings.proxy_url, http_client=self.http_client
         )
         self.muzofond = muzofond or MuzofondProvider(
+            proxy_url=settings.proxy_url, http_client=self.http_client
+        )
+        self.audius = audius or AudiusProvider(
             proxy_url=settings.proxy_url, http_client=self.http_client
         )
         self._semaphore = asyncio.Semaphore(3)
@@ -328,12 +337,12 @@ class Downloader:
     async def _try_resolve_direct_url(
         self, track: Track, quality: int
     ) -> tuple[str, int] | None:
-        """Resolve a public Hitmo CDN MP3 URL suitable for Telegram URLInputFile."""
-        if track.provider != "hitmo":
+        """Resolve a public Hitmo/Audius CDN MP3 URL suitable for Telegram URLInputFile."""
+        if track.provider not in {"hitmo", "audius"}:
             return None
 
         session = self.http_client.get_session()
-        headers = self._headers_for_provider("hitmo")
+        headers = self._headers_for_provider(track.provider)
         timeout = aiohttp.ClientTimeout(total=4.0)
         candidates: list[tuple[str, int, float]] = []
 
@@ -388,7 +397,7 @@ class Downloader:
 
     def prefetch(self, track: Track) -> None:
         """Start non-blocking background prefetch while user picks MP3 quality."""
-        if track.provider not in {"hitmo", "muzofond"}:
+        if track.provider not in {"hitmo", "muzofond", "audius"}:
             return
         if track.duration and track.duration > self.settings.max_duration_sec:
             return
@@ -435,8 +444,15 @@ class Downloader:
         out_template = str(out_dir / f"{safe_stem}.%(ext)s")
         target_url = normalize_download_url(track)
 
+        # Prefer Telegram-native M4A/MP3 formats to skip slow LAME re-encoding on Render 0.1 vCPU.
+        fmt = (
+            "bestaudio[ext=m4a][abr<=140]/bestaudio[ext=mp3][abr<=140]/bestaudio[ext=m4a]/bestaudio/best"
+            if quality <= 128
+            else "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+        )
+
         ydl_opts: dict = {
-            "format": "bestaudio/best",
+            "format": fmt,
             "outtmpl": out_template,
             "noplaylist": True,
             "quiet": True,
@@ -444,17 +460,10 @@ class Downloader:
             "logger": _YtdlpLogger(),
             "socket_timeout": 20,
             "retries": 2,
+            "concurrent_fragment_downloads": 8,
             "ffmpeg_location": ffmpeg_dir,
             "js_runtimes": {"deno": {"path": None}, "node": {"path": None}},
             "remote_components": ["ejs:github"],
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": str(quality),
-                },
-                {"key": "FFmpegMetadata", "add_metadata": True},
-            ],
         }
 
         if self.settings.proxy_url:
@@ -465,12 +474,56 @@ class Downloader:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([target_url])
 
-        mp3_files = sorted(
-            out_dir.glob("*.mp3"), key=lambda p: p.stat().st_size, reverse=True
+        candidates = [
+            p
+            for p in out_dir.iterdir()
+            if p.is_file() and not p.name.endswith((".part", ".ytdl"))
+        ]
+        if not candidates:
+            raise DownloadError("yt-dlp did not produce an audio file.")
+        downloaded = max(candidates, key=lambda p: p.stat().st_size)
+
+        # Native .m4a and .mp3 play directly in Telegram without CPU-heavy re-encoding.
+        if downloaded.suffix.lower() in {".m4a", ".mp3"}:
+            return downloaded
+
+        # Convert .webm/.opus/.ogg etc. to MP3 using fast LAME compression_level 9.
+        mp3_out = out_dir / f"{safe_stem}.mp3"
+        ffmpeg_bin = str(
+            Path(ffmpeg_dir)
+            / ("ffmpeg.exe" if (Path(ffmpeg_dir) / "ffmpeg.exe").exists() else "ffmpeg")
         )
-        if not mp3_files:
-            raise DownloadError("FFmpeg did not produce an MP3 file.")
-        return mp3_files[0]
+        if not Path(ffmpeg_bin).exists():
+            ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+
+        subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(downloaded),
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                f"{quality}k",
+                "-compression_level",
+                "9",
+                "-metadata",
+                f"title={track.title}",
+                "-metadata",
+                f"artist={track.artist}",
+                str(mp3_out),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=120,
+        )
+        downloaded.unlink(missing_ok=True)
+        return mp3_out
 
     async def _fetch_thumbnail(self, url: str | None) -> bytes | None:
         if not url:
@@ -489,12 +542,21 @@ class Downloader:
     async def _download_via_direct_provider_fallback(
         self, track: Track, quality: int, provider_name: str
     ) -> tuple[bytes, int] | None:
-        engine = self.hitmo if provider_name == "hitmo" else self.muzofond
+        if self.cooldown.is_blocked(provider_name):
+            return None
+        if provider_name == "hitmo":
+            engine = self.hitmo
+        elif provider_name == "muzofond":
+            engine = self.muzofond
+        else:
+            engine = self.audius
         query = f"{track.artist} {track.title}".strip()
         try:
             found = await asyncio.wait_for(engine.search(query, limit=12), timeout=5.0)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("%s fallback search failed for %r: %s", provider_name, query, exc)
+            if ProviderCooldown.is_block_error(exc):
+                self.cooldown.mark_blocked(provider_name)
             return None
 
         matches = select_matching_candidates(track, found)
@@ -572,15 +634,15 @@ class Downloader:
         fallback_provider: str | None = None
         final_duration = track.duration
 
-        # 1. Fast direct-MP3 providers (Hitmo / Muzofond) -> RAM / URLInputFile (no temp dir!)
-        if track.provider in {"hitmo", "muzofond"}:
+        # 1. Fast direct-MP3 providers (Hitmo / Muzofond / Audius) -> RAM / URLInputFile (no temp dir!)
+        if track.provider in {"hitmo", "muzofond", "audius"}:
             async with self._semaphore:
                 prefetched = self.prefetch_cache.get(track.key)
 
-                # URLInputFile fast-path for Hitmo when not already prefetched into RAM
+                # URLInputFile fast-path for Hitmo/Audius when not already prefetched into RAM
                 if (
                     allow_direct_url
-                    and track.provider == "hitmo"
+                    and track.provider in {"hitmo", "audius"}
                     and prefetched is None
                 ):
                     resolved, thumb = await asyncio.gather(
@@ -681,8 +743,16 @@ class Downloader:
                             used_fallback = True
                             fallback_provider = "soundcloud"
                         except Exception as fb_exc:
-                            thumb_task.cancel()
-                            raise DownloadError(str(fb_exc)) from fb_exc
+                            au_res = await self._download_via_direct_provider_fallback(
+                                track, quality, "audius"
+                            )
+                            if au_res is not None:
+                                audio_bytes_fb, final_duration = au_res
+                                used_fallback = True
+                                fallback_provider = "audius"
+                            else:
+                                thumb_task.cancel()
+                                raise DownloadError(str(fb_exc)) from fb_exc
 
                 thumbnail_bytes = await thumb_task
 
@@ -717,7 +787,7 @@ class Downloader:
 
             return DownloadResult(
                 file_path=file_path,
-                filename=filename,
+                filename=f"{sanitize_filename(f'{track.artist} - {track.title}')}{file_path.suffix}",
                 thumbnail_bytes=thumbnail_bytes,
                 quality=quality,
                 file_size=file_size,

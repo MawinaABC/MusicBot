@@ -20,6 +20,7 @@ PROVIDER_LABELS: dict[str, str] = {
     "muzofond": "Muzofond",
     "ytmusic": "YouTube Music",
     "soundcloud": "SoundCloud",
+    "audius": "Audius",
 }
 
 _FP_NOISE_RE = re.compile(
