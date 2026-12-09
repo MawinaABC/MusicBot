@@ -67,7 +67,15 @@ class Storage:
             CREATE TABLE IF NOT EXISTS user_settings (
                 user_id INTEGER PRIMARY KEY,
                 quality INTEGER NOT NULL,
+                auto_clean INTEGER NOT NULL DEFAULT 1,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cleanup_messages (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
             );
 
             CREATE TABLE IF NOT EXISTS search_sessions (
@@ -90,6 +98,14 @@ class Storage:
         if "extra_urls_json" not in cols:
             self._conn.execute(
                 "ALTER TABLE tracks ADD COLUMN extra_urls_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        user_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(user_settings)").fetchall()
+        }
+        if "auto_clean" not in user_cols:
+            self._conn.execute(
+                "ALTER TABLE user_settings ADD COLUMN auto_clean INTEGER NOT NULL DEFAULT 1"
             )
         self._conn.commit()
 
@@ -451,6 +467,116 @@ class Storage:
     async def set_user_quality(self, user_id: int, quality: int) -> None:
         async with self._lock:
             await asyncio.to_thread(self._set_user_quality_sync, user_id, quality)
+
+    def _get_user_auto_clean_sync(self, user_id: int, default: bool = True) -> bool:
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT auto_clean FROM user_settings WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if row is None or row["auto_clean"] is None:
+            return default
+        return bool(int(row["auto_clean"]))
+
+    async def get_user_auto_clean(self, user_id: int, default: bool = True) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._get_user_auto_clean_sync, user_id, default
+            )
+
+    def _set_user_auto_clean_sync(
+        self, user_id: int, enabled: bool, default_quality: int = 192
+    ) -> None:
+        conn = self._require_conn()
+        now = int(time.time())
+        conn.execute(
+            """
+            INSERT INTO user_settings (user_id, quality, auto_clean, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                auto_clean = excluded.auto_clean,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, default_quality, 1 if enabled else 0, now),
+        )
+        conn.commit()
+
+    async def set_user_auto_clean(
+        self, user_id: int, enabled: bool, default_quality: int = 192
+    ) -> None:
+        async with self._lock:
+            await asyncio.to_thread(
+                self._set_user_auto_clean_sync, user_id, enabled, default_quality
+            )
+
+    def _toggle_user_auto_clean_sync(
+        self, user_id: int, default_quality: int = 192
+    ) -> bool:
+        current = self._get_user_auto_clean_sync(user_id, default=True)
+        new_value = not current
+        self._set_user_auto_clean_sync(user_id, new_value, default_quality=default_quality)
+        return new_value
+
+    async def toggle_user_auto_clean(
+        self, user_id: int, default_quality: int = 192
+    ) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._toggle_user_auto_clean_sync, user_id, default_quality
+            )
+
+    def _track_cleanup_messages_sync(self, chat_id: int, message_ids: list[int]) -> None:
+        clean_ids = [int(mid) for mid in message_ids if mid]
+        if not clean_ids:
+            return
+        conn = self._require_conn()
+        now = int(time.time())
+        cutoff = now - 172800  # 48h Telegram delete_message window
+        conn.execute("DELETE FROM cleanup_messages WHERE created_at < ?", (cutoff,))
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO cleanup_messages (chat_id, message_id, created_at)
+            VALUES (?, ?, ?)
+            """,
+            [(chat_id, mid, now) for mid in clean_ids],
+        )
+        conn.execute(
+            """
+            DELETE FROM cleanup_messages
+            WHERE chat_id = ? AND message_id NOT IN (
+                SELECT message_id FROM cleanup_messages
+                WHERE chat_id = ?
+                ORDER BY created_at DESC, message_id DESC
+                LIMIT 50
+            )
+            """,
+            (chat_id, chat_id),
+        )
+        conn.commit()
+
+    async def track_cleanup_messages(self, chat_id: int, message_ids: list[int]) -> None:
+        async with self._lock:
+            await asyncio.to_thread(
+                self._track_cleanup_messages_sync, chat_id, message_ids
+            )
+
+    def _pop_cleanup_messages_sync(self, chat_id: int) -> list[int]:
+        conn = self._require_conn()
+        cutoff = int(time.time()) - 172800
+        rows = conn.execute(
+            """
+            SELECT message_id FROM cleanup_messages
+            WHERE chat_id = ? AND created_at >= ?
+            ORDER BY message_id ASC
+            """,
+            (chat_id, cutoff),
+        ).fetchall()
+        conn.execute("DELETE FROM cleanup_messages WHERE chat_id = ?", (chat_id,))
+        conn.commit()
+        return [int(row["message_id"]) for row in rows]
+
+    async def pop_cleanup_messages(self, chat_id: int) -> list[int]:
+        async with self._lock:
+            return await asyncio.to_thread(self._pop_cleanup_messages_sync, chat_id)
 
     def _create_search_session_sync(
         self, user_id: int, query: str, provider: str, track_keys: list[str]

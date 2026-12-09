@@ -1,4 +1,4 @@
-"""Inline keyboards for search results, pagination, and quality selection."""
+"""Inline keyboards for search results, pagination, quality, and auto-clean toggle."""
 
 from __future__ import annotations
 
@@ -13,6 +13,13 @@ def _truncate(text: str, max_len: int = 44) -> str:
     return text[: max_len - 1].rstrip() + "…"
 
 
+def _auto_clean_label(enabled: bool, long: bool = False) -> str:
+    state = "ВКЛ" if enabled else "ВЫКЛ"
+    if long:
+        return f"🧹 Удалять лишние сообщения: {state}"
+    return f"🧹 Чистый чат: {state}"
+
+
 def build_search_keyboard(
     sid: str,
     tracks: list[Track],
@@ -20,6 +27,7 @@ def build_search_keyboard(
     page_size: int,
     provider: str,
     default_quality: int,
+    auto_clean: bool = True,
 ) -> InlineKeyboardMarkup:
     total_pages = max(1, (len(tracks) + page_size - 1) // page_size)
     page = max(0, min(page, total_pages - 1))
@@ -69,6 +77,10 @@ def build_search_keyboard(
                 text=f"⚙️ Качество: {default_quality} kbps",
                 callback_data=f"qmenu:{sid}:{page}",
             ),
+            InlineKeyboardButton(
+                text=_auto_clean_label(auto_clean),
+                callback_data=f"tc:s:{sid}:{page}",
+            ),
         ]
     )
 
@@ -81,6 +93,7 @@ def build_track_quality_keyboard(
     cached_qualities: set[int] | None = None,
     sid: str | None = None,
     page: int = 0,
+    auto_clean: bool = True,
 ) -> InlineKeyboardMarkup:
     cached = cached_qualities or set()
     quality_buttons: list[InlineKeyboardButton] = []
@@ -104,8 +117,21 @@ def build_track_quality_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="⬅️ Назад к результатам",
+                    text="⬅️ Назад",
                     callback_data=f"pg:{sid}:{page}",
+                ),
+                InlineKeyboardButton(
+                    text=_auto_clean_label(auto_clean),
+                    callback_data=f"tc:t:{track_key}:{sid}:{page}",
+                ),
+            ]
+        )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=_auto_clean_label(auto_clean),
+                    callback_data=f"tc:t:{track_key}",
                 )
             ]
         )
@@ -116,6 +142,7 @@ def build_quality_settings_keyboard(
     current_quality: int,
     sid: str | None = None,
     page: int = 0,
+    auto_clean: bool = True,
 ) -> InlineKeyboardMarkup:
     buttons: list[InlineKeyboardButton] = []
     for q in ALLOWED_QUALITIES:
@@ -125,7 +152,16 @@ def build_quality_settings_keyboard(
             InlineKeyboardButton(text=f"{prefix}{q} kbps", callback_data=cb)
         )
 
-    rows: list[list[InlineKeyboardButton]] = [buttons]
+    toggle_cb = f"tc:q:{sid}:{page}" if sid else "tc:q"
+    rows: list[list[InlineKeyboardButton]] = [
+        buttons,
+        [
+            InlineKeyboardButton(
+                text=_auto_clean_label(auto_clean, long=True),
+                callback_data=toggle_cb,
+            )
+        ],
+    ]
     if sid:
         rows.append(
             [

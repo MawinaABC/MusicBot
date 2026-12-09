@@ -80,14 +80,19 @@ async def test_cb_download_track_sends_audio_caches_and_cleans_up(
         )
     )
 
-    status_msg = SimpleNamespace(delete=AsyncMock(), edit_text=AsyncMock())
+    await storage.track_cleanup_messages(777, [9])
+
+    status_msg = SimpleNamespace(
+        message_id=11, delete=AsyncMock(), edit_text=AsyncMock()
+    )
     sent_audio_msg = SimpleNamespace(audio=SimpleNamespace(file_id="cached_fid_192"))
     message = SimpleNamespace(
+        message_id=10,
         chat=SimpleNamespace(id=777),
         answer=AsyncMock(return_value=status_msg),
         answer_audio=AsyncMock(return_value=sent_audio_msg),
     )
-    bot = SimpleNamespace(send_chat_action=AsyncMock())
+    bot = SimpleNamespace(send_chat_action=AsyncMock(), delete_message=AsyncMock())
     callback = SimpleNamespace(
         data=f"dl:{track.key}:192",
         message=message,
@@ -108,9 +113,135 @@ async def test_cb_download_track_sends_audio_caches_and_cleans_up(
             chat_id=777, action=ChatAction.UPLOAD_VOICE
         )
         message.answer_audio.assert_awaited_once()
-        status_msg.delete.assert_awaited_once()
+        deleted_ids = {
+            call.kwargs["message_id"]
+            for call in bot.delete_message.await_args_list
+        }
+        assert deleted_ids == {9, 10, 11}
         assert await storage.get_cached_audio(track.key, 192) == "cached_fid_192"
         assert not dl_dir.exists()
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_cb_download_track_keeps_messages_when_auto_clean_disabled(
+    tmp_path: Path,
+) -> None:
+    storage = Storage(tmp_path / "no_clean.db")
+    await storage.init()
+    settings = _make_settings(tmp_path / "no_clean.db")
+    await storage.set_user_auto_clean(105, False, settings.default_quality)
+    await storage.track_cleanup_messages(778, [20])
+
+    track = Track(
+        key=make_track_key("soundcloud", "vid_keep"),
+        raw_id="vid_keep",
+        provider="soundcloud",
+        title="Keep",
+        artist="Artist",
+        duration=200,
+        url="https://soundcloud.com/artist/keep",
+    )
+    await storage.save_tracks([track])
+
+    dl_dir = tmp_path / "dl_keep"
+    dl_dir.mkdir()
+    m4a_file = dl_dir / "track.m4a"
+    m4a_file.write_bytes(b"ftypM4A-test-data")
+
+    downloader = MagicMock()
+    downloader.get_track_lock.return_value = asyncio.Lock()
+    downloader.download = AsyncMock(
+        return_value=DownloadResult(
+            file_path=m4a_file,
+            filename="Artist - Keep.m4a",
+            quality=192,
+            file_size=m4a_file.stat().st_size,
+            duration=200,
+            temp_dir=dl_dir,
+        )
+    )
+
+    status_msg = SimpleNamespace(
+        message_id=22, delete=AsyncMock(), edit_text=AsyncMock()
+    )
+    sent_audio_msg = SimpleNamespace(audio=SimpleNamespace(file_id="fid_keep"))
+    message = SimpleNamespace(
+        message_id=21,
+        chat=SimpleNamespace(id=778),
+        answer=AsyncMock(return_value=status_msg),
+        answer_audio=AsyncMock(return_value=sent_audio_msg),
+    )
+    bot = SimpleNamespace(send_chat_action=AsyncMock(), delete_message=AsyncMock())
+    callback = SimpleNamespace(
+        data=f"dl:{track.key}:192",
+        message=message,
+        bot=bot,
+        from_user=SimpleNamespace(id=105),
+        answer=AsyncMock(),
+    )
+
+    try:
+        await cb_download_track(
+            callback=callback,
+            storage=storage,
+            downloader=downloader,
+            settings=settings,
+        )
+        bot.delete_message.assert_not_awaited()
+        status_msg.delete.assert_awaited_once()
+    finally:
+        await storage.close()
+
+
+@pytest.mark.asyncio
+async def test_cb_download_track_cache_hit_runs_auto_clean(tmp_path: Path) -> None:
+    storage = Storage(tmp_path / "cache_clean.db")
+    await storage.init()
+    settings = _make_settings(tmp_path / "cache_clean.db")
+    track = Track(
+        key=make_track_key("soundcloud", "vid_cached"),
+        raw_id="vid_cached",
+        provider="soundcloud",
+        title="Cached",
+        artist="Artist",
+        duration=180,
+        url="https://soundcloud.com/artist/cached",
+    )
+    await storage.save_tracks([track])
+    await storage.save_cached_audio(track.key, 192, "fid_cached", 2_000_000, track=track)
+    await storage.track_cleanup_messages(779, [30])
+
+    downloader = MagicMock()
+    message = SimpleNamespace(
+        message_id=31,
+        chat=SimpleNamespace(id=779),
+        answer=AsyncMock(),
+        answer_audio=AsyncMock(),
+    )
+    bot = SimpleNamespace(delete_message=AsyncMock())
+    callback = SimpleNamespace(
+        data=f"dl:{track.key}:192",
+        message=message,
+        bot=bot,
+        from_user=SimpleNamespace(id=106),
+        answer=AsyncMock(),
+    )
+
+    try:
+        await cb_download_track(
+            callback=callback,
+            storage=storage,
+            downloader=downloader,
+            settings=settings,
+        )
+        message.answer_audio.assert_awaited_once()
+        deleted_ids = {
+            call.kwargs["message_id"]
+            for call in bot.delete_message.await_args_list
+        }
+        assert deleted_ids == {30, 31}
     finally:
         await storage.close()
 

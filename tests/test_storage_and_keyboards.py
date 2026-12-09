@@ -77,10 +77,22 @@ async def test_storage_tracks_cache_and_sessions(tmp_path: Path) -> None:
         assert await storage.get_any_cached_audio(track.key, 128) == ("file_128", 128)
         assert await storage.get_any_cached_audio(track.key, 192) == ("file_320", 320)
 
-        # User quality preference
+        # User quality & auto-clean preferences
         assert await storage.get_user_quality(42, 192) == 192
         await storage.set_user_quality(42, 320)
         assert await storage.get_user_quality(42, 192) == 320
+
+        assert await storage.get_user_auto_clean(42) is True
+        assert await storage.toggle_user_auto_clean(42, 192) is False
+        assert await storage.get_user_auto_clean(42) is False
+        assert await storage.get_user_quality(42, 192) == 320
+        await storage.set_user_auto_clean(42, True, 192)
+        assert await storage.get_user_auto_clean(42) is True
+
+        # Cleanup message tracking
+        await storage.track_cleanup_messages(100, [1, 2, 3])
+        assert await storage.pop_cleanup_messages(100) == [1, 2, 3]
+        assert await storage.pop_cleanup_messages(100) == []
 
         # Search sessions
         sid = await storage.create_search_session(
