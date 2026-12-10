@@ -4,3 +4,4 @@ yt-dlp>=2025.1
 static-ffmpeg>=2.7
 python-dotenv>=1.0
 mutagen>=1.47
+shazamio>=0.8,<1

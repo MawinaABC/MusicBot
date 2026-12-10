@@ -1,9 +1,12 @@
-"""aiohttp web server for Render health checks, webhook, and polling modes."""
+"""aiohttp web server for Render health checks, live diagnostics, webhook, and polling modes."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from aiogram import Bot, Dispatcher
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
@@ -14,21 +17,34 @@ from src.keep_alive import KeepAliveTask
 
 LOGGER = logging.getLogger(__name__)
 
+MetricsProvider = Callable[[], Awaitable[dict[str, Any]]]
 
-def create_health_app(mode: str, started_at: float | None = None) -> web.Application:
+
+def create_health_app(
+    mode: str,
+    started_at: float | None = None,
+    metrics_provider: MetricsProvider | None = None,
+) -> web.Application:
     """Create an aiohttp app with / and /health endpoints (GET & HEAD)."""
     boot_time = started_at or time.monotonic()
     app = web.Application()
 
     async def health_handler(_request: web.Request) -> web.Response:
         uptime = int(time.monotonic() - boot_time)
-        return web.json_response(
-            {
-                "status": "ok",
-                "mode": mode,
-                "uptime_sec": uptime,
-            }
-        )
+        payload: dict[str, Any] = {
+            "status": "ok",
+            "mode": mode,
+            "uptime_sec": uptime,
+        }
+        if metrics_provider is not None:
+            try:
+                extra = await metrics_provider()
+                payload.update(extra)
+                if extra.get("db_ok") is False:
+                    payload["status"] = "degraded"
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Health metrics collection skipped: %s", exc)
+        return web.json_response(payload)
 
     app.router.add_get("/", health_handler)
     app.router.add_get("/health", health_handler)
@@ -40,12 +56,13 @@ async def run_webhook(
     dp: Dispatcher,
     settings: Settings,
     keep_alive: KeepAliveTask | None = None,
+    metrics_provider: MetricsProvider | None = None,
 ) -> None:
     """Run bot in webhook mode on Render / cloud platforms."""
     assert settings.webhook_url is not None
     full_webhook_url = f"{settings.webhook_url}{settings.webhook_path}"
 
-    app = create_health_app(mode="webhook")
+    app = create_health_app(mode="webhook", metrics_provider=metrics_provider)
     handler = SimpleRequestHandler(
         dispatcher=dp,
         bot=bot,
@@ -79,9 +96,6 @@ async def run_webhook(
     LOGGER.info("Webhook server listening on %s:%d", settings.host, settings.port)
 
     try:
-        # Keep running until cancelled/interrupted
-        import asyncio
-
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()
@@ -92,11 +106,12 @@ async def run_polling(
     dp: Dispatcher,
     settings: Settings,
     keep_alive: KeepAliveTask | None = None,
+    metrics_provider: MetricsProvider | None = None,
 ) -> None:
     """Run bot in long-polling mode (local development), with optional health server."""
     runner: web.AppRunner | None = None
     if settings.enable_health_server:
-        health_app = create_health_app(mode="polling")
+        health_app = create_health_app(mode="polling", metrics_provider=metrics_provider)
         runner = web.AppRunner(health_app)
         await runner.setup()
         site = web.TCPSite(runner, host=settings.host, port=settings.port)

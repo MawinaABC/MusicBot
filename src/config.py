@@ -30,6 +30,15 @@ def _parse_int(value: str | None, default: int, minimum: int = 1) -> int:
         return default
 
 
+def _parse_optional_int(value: str | None) -> int | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        return int(value.strip())
+    except ValueError:
+        return None
+
+
 def _materialize_cookies_from_b64(b64_value: str) -> str | None:
     cleaned = b64_value.strip()
     if not cleaned:
@@ -63,10 +72,22 @@ class Settings:
     keep_alive_interval_sec: int
     keep_alive_url: str | None
     enable_health_server: bool
+    cache_chat_id: int | None = None
+    max_batch_tracks: int = 20
+    download_timeout_sec: int = 90
+    enable_shazam: bool = True
+    cookies_is_temp: bool = False
 
     @property
     def max_file_size_bytes(self) -> int:
         return self.max_file_size_mb * 1024 * 1024
+
+    def cleanup_temp_files(self) -> None:
+        if self.cookies_is_temp and self.cookies_file:
+            try:
+                Path(self.cookies_file).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def load_settings(require_token: bool = True) -> Settings:
@@ -116,10 +137,12 @@ def load_settings(require_token: bool = True) -> Settings:
         default_quality = 192
 
     cookies_file = os.getenv("COOKIES_FILE", "").strip() or None
+    cookies_is_temp = False
     if not cookies_file:
         cookies_b64 = os.getenv("YTDLP_COOKIES_B64", "").strip()
         if cookies_b64:
             cookies_file = _materialize_cookies_from_b64(cookies_b64)
+            cookies_is_temp = bool(cookies_file)
 
     keep_alive_url_raw = (
         os.getenv("KEEP_ALIVE_URL", "").strip()
@@ -147,7 +170,9 @@ def load_settings(require_token: bool = True) -> Settings:
         max_file_size_mb=_parse_int(os.getenv("MAX_FILE_SIZE_MB"), 48, minimum=5),
         search_limit=_parse_int(os.getenv("SEARCH_LIMIT"), 24, minimum=5),
         page_size=_parse_int(os.getenv("PAGE_SIZE"), 6, minimum=3),
-        db_path=Path(os.getenv("DB_PATH", "data/musicbot.db").strip() or "data/musicbot.db"),
+        db_path=Path(
+            os.getenv("DB_PATH", "data/musicbot.db").strip() or "data/musicbot.db"
+        ),
         proxy_url=os.getenv("PROXY_URL", "").strip() or None,
         cookies_file=cookies_file,
         keep_alive_enabled=_parse_bool(os.getenv("KEEP_ALIVE_ENABLED"), default=True),
@@ -156,4 +181,11 @@ def load_settings(require_token: bool = True) -> Settings:
         ),
         keep_alive_url=keep_alive_url,
         enable_health_server=enable_health_server,
+        cache_chat_id=_parse_optional_int(os.getenv("CACHE_CHAT_ID")),
+        max_batch_tracks=_parse_int(os.getenv("MAX_BATCH_TRACKS"), 20, minimum=1),
+        download_timeout_sec=_parse_int(
+            os.getenv("DOWNLOAD_TIMEOUT_SEC"), 90, minimum=15
+        ),
+        enable_shazam=_parse_bool(os.getenv("ENABLE_SHAZAM"), default=True),
+        cookies_is_temp=cookies_is_temp,
     )

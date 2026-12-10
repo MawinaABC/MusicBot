@@ -1,4 +1,4 @@
-"""SoundCloud search provider via yt-dlp."""
+"""SoundCloud search provider: Direct async API v2 with DRM filtering + yt-dlp fallback."""
 
 from __future__ import annotations
 
@@ -6,11 +6,15 @@ import asyncio
 import logging
 import math
 import re
+from typing import TYPE_CHECKING, Any
 
 import yt_dlp
 
 from src.models import Track, make_track_key, parse_duration
 from src.providers.base import MusicProvider
+
+if TYPE_CHECKING:
+    from src.providers.sc_api import SoundCloudApiClient
 
 LOGGER = logging.getLogger(__name__)
 
@@ -82,6 +86,13 @@ _ALLOW_LONG_RE = _tb_re(
     r"mix|set|podcast|hours?|hrs?|album|concert|live|альбом|концерт|подкаст|микс|час\w*"
 )
 
+_REMIX_BOOST_RE = _tb_re(
+    r"remix|rmx|ремикс|bootleg|flip|club\s*mix|vip\s*mix|dj\s*mix|edit|mashup"
+)
+_SLOWED_BOOST_RE = _tb_re(
+    r"slowed|slow\s*down|замедлен\w*|reverb|реверб|nightcore|sped\s*up|speed\s*up|ускорен\w*"
+)
+
 # Each entry: (key, target_re, query_exempt_re, check_uploader)
 _UNWANTED_MODIFIER_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], bool], ...] = (
     ("remix", _tb_re(r"remix|rmx|ремикс"), _tb_re(r"remix|rmx|ремикс"), True),
@@ -126,6 +137,12 @@ _UNWANTED_MODIFIER_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], boo
     ),
 )
 
+_FILTER_EXEMPT_KEYS: dict[str, frozenset[str]] = {
+    "remixes": frozenset({"remix", "bootleg", "mashup", "hardstyle", "phonk"}),
+    "slowed": frozenset({"slowed", "reverb", "nightcore", "sped_up", "8d"}),
+    "sets": frozenset({"remix", "bootleg", "live", "hours", "podcast", "loop"}),
+}
+
 
 def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
@@ -169,10 +186,17 @@ def _is_tag_only_right(right: str) -> bool:
     return all(t in _TAG_ONLY_WORDS or bool(_YEAR_4_RE.fullmatch(t)) for t in tokens)
 
 
-def count_unwanted_modifiers(query: str, title: str, uploader: str = "") -> int:
+def count_unwanted_modifiers(
+    query: str,
+    title: str,
+    uploader: str = "",
+    exempt_keys: frozenset[str] = frozenset(),
+) -> int:
     """Count unwanted modifier categories present in title/uploader unless requested in query."""
     count = 0
-    for _key, target_re, query_exempt_re, check_uploader in _UNWANTED_MODIFIER_RULES:
+    for key, target_re, query_exempt_re, check_uploader in _UNWANTED_MODIFIER_RULES:
+        if key in exempt_keys:
+            continue
         if query_exempt_re.search(query):
             continue
         if target_re.search(title) or (check_uploader and uploader and target_re.search(uploader)):
@@ -242,6 +266,8 @@ def _score_soundcloud_entry(
     duration: int,
     view_count: int = 0,
     like_count: int = 0,
+    is_drm: bool = False,
+    filter_mode: str = "originals",
 ) -> tuple[int, float, bool]:
     raw_q_tokens = _tokenize(query)
     seen_q: set[str] = set()
@@ -261,11 +287,20 @@ def _score_soundcloud_entry(
         else 1.0
     )
 
-    unwanted = count_unwanted_modifiers(query, raw_title, raw_uploader)
+    exempt_keys = _FILTER_EXEMPT_KEYS.get(filter_mode, frozenset())
+    unwanted = count_unwanted_modifiers(
+        query, raw_title, raw_uploader, exempt_keys=exempt_keys
+    )
     is_preview = 0 < duration <= 31
-    is_long_loop = duration > 540 and not bool(_ALLOW_LONG_RE.search(query))
+    is_long_loop = (
+        duration > 540
+        and filter_mode != "sets"
+        and not bool(_ALLOW_LONG_RE.search(query))
+    )
 
-    if is_preview:
+    if is_drm:
+        tier = 4
+    elif is_preview:
         tier = 3
     elif token_coverage < 0.5:
         tier = 2
@@ -303,6 +338,23 @@ def _score_soundcloud_entry(
         if phrase_re.search(_norm(raw_title)) or phrase_re.search(_norm(raw_uploader)):
             score += 10.0
 
+    # Apply filter-mode relevance boosts
+    if filter_mode == "remixes":
+        if _REMIX_BOOST_RE.search(raw_title) or _REMIX_BOOST_RE.search(raw_uploader):
+            score += 35.0
+        else:
+            tier = max(tier, 1)
+    elif filter_mode == "slowed":
+        if _SLOWED_BOOST_RE.search(raw_title) or _SLOWED_BOOST_RE.search(raw_uploader):
+            score += 35.0
+        else:
+            tier = max(tier, 1)
+    elif filter_mode == "sets":
+        if duration >= 600 or _ALLOW_LONG_RE.search(raw_title):
+            score += 35.0
+        else:
+            tier = max(tier, 1)
+
     score -= 20.0 * unwanted
     if is_long_loop:
         score -= 25.0
@@ -323,6 +375,8 @@ def score_soundcloud_entry(
     duration: int,
     view_count: int = 0,
     like_count: int = 0,
+    is_drm: bool = False,
+    filter_mode: str = "originals",
 ) -> tuple[int, float]:
     """Score a SoundCloud search entry, returning (tier, score)."""
     tier, score, _is_exact = _score_soundcloud_entry(
@@ -332,6 +386,8 @@ def score_soundcloud_entry(
         duration,
         view_count=view_count,
         like_count=like_count,
+        is_drm=is_drm,
+        filter_mode=filter_mode,
     )
     return (tier, score)
 
@@ -343,13 +399,53 @@ def _safe_int(value: object) -> int:
         return 0
 
 
+def entry_to_track(
+    entry: dict[str, Any],
+    query: str = "",
+    provider_name: str = "soundcloud",
+) -> Track | None:
+    """Convert a normalized SoundCloud entry dict into a domain Track."""
+    raw_id = str(entry.get("id") or entry.get("url") or "").strip()
+    url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+    raw_title = str(entry.get("title") or "").strip()
+    if not raw_id or not url or not raw_title:
+        return None
+    raw_uploader = str(
+        entry.get("artist")
+        or entry.get("uploader")
+        or entry.get("channel")
+        or ""
+    ).strip()
+    artist, clean_title = extract_clean_artist_title(raw_title, raw_uploader, query)
+    duration = parse_duration(entry.get("duration"))
+    thumbnail_url = entry.get("thumbnail")
+    return Track(
+        key=make_track_key(provider_name, raw_id),
+        raw_id=raw_id,
+        provider=provider_name,
+        title=clean_title,
+        artist=artist,
+        duration=duration,
+        url=url,
+        thumbnail_url=str(thumbnail_url) if thumbnail_url else None,
+        album=str(entry.get("album")).strip() if entry.get("album") else None,
+        artist_id=str(entry.get("artist_id")).strip() if entry.get("artist_id") else None,
+        genre=str(entry.get("genre")).strip() if entry.get("genre") else None,
+        play_count=_safe_int(entry.get("view_count")),
+        like_count=_safe_int(entry.get("like_count")),
+        stream_url=str(entry.get("stream_url")).strip() if entry.get("stream_url") else None,
+        is_drm=bool(entry.get("is_drm")),
+    )
+
+
 def rank_soundcloud_entries(
     query: str,
     entries: list[dict],
     limit: int,
     provider_name: str = "soundcloud",
+    filter_mode: str = "originals",
 ) -> list[Track]:
-    """Deduplicate, score, filter, and rank raw SoundCloud yt-dlp entries."""
+    """Deduplicate, score, filter (including DRM), and rank SoundCloud entries."""
     deduped: dict[str, dict] = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -361,12 +457,16 @@ def rank_soundcloud_entries(
             continue
 
         prev = deduped.get(raw_id)
-        if prev is None or _safe_int(entry.get("view_count")) > _safe_int(prev.get("view_count")):
+        if prev is None or (
+            bool(prev.get("is_drm")) and not bool(entry.get("is_drm"))
+        ) or _safe_int(entry.get("view_count")) > _safe_int(prev.get("view_count")):
             deduped[raw_id] = entry
 
     scored: list[tuple[int, float, Track]] = []
-    for raw_id, entry in deduped.items():
-        url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+    for _raw_id, entry in deduped.items():
+        track = entry_to_track(entry, query=query, provider_name=provider_name)
+        if track is None:
+            continue
         raw_title = str(entry.get("title") or "").strip()
         raw_uploader = str(
             entry.get("artist")
@@ -374,32 +474,21 @@ def rank_soundcloud_entries(
             or entry.get("channel")
             or ""
         ).strip()
-        duration = parse_duration(entry.get("duration"))
-        view_count = _safe_int(entry.get("view_count"))
-        like_count = _safe_int(entry.get("like_count"))
-        thumbnail_url = entry.get("thumbnail")
-
         tier, score, _is_exact = _score_soundcloud_entry(
             query,
             raw_title,
             raw_uploader,
-            duration,
-            view_count=view_count,
-            like_count=like_count,
-        )
-        artist, clean_title = extract_clean_artist_title(raw_title, raw_uploader, query)
-        track = Track(
-            key=make_track_key(provider_name, raw_id),
-            raw_id=raw_id,
-            provider=provider_name,
-            title=clean_title,
-            artist=artist,
-            duration=duration,
-            url=url,
-            thumbnail_url=str(thumbnail_url) if thumbnail_url else None,
+            track.duration,
+            view_count=track.play_count,
+            like_count=track.like_count,
+            is_drm=track.is_drm,
+            filter_mode=filter_mode,
         )
         scored.append((tier, score, track))
 
+    # Eliminate DRM tracks (tier 4) whenever any playable track exists
+    if any(t < 4 for t, _s, _tr in scored):
+        scored = [item for item in scored if item[0] < 4]
     if any(t < 3 for t, _s, _tr in scored):
         scored = [item for item in scored if item[0] < 3]
     if sum(1 for t, _s, _tr in scored if t <= 1) >= 3:
@@ -426,6 +515,42 @@ def rank_soundcloud_entries(
     return result
 
 
+def _needs_supplemental_the_query(query: str, entries: list[dict]) -> bool:
+    exact_tier0_count = 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_title = str(entry.get("title") or "").strip()
+        if not raw_title:
+            continue
+        raw_uploader = str(
+            entry.get("artist")
+            or entry.get("uploader")
+            or entry.get("channel")
+            or ""
+        ).strip()
+        tier, _score, is_exact = _score_soundcloud_entry(
+            query,
+            raw_title,
+            raw_uploader,
+            parse_duration(entry.get("duration")),
+            view_count=_safe_int(entry.get("view_count")),
+            like_count=_safe_int(entry.get("like_count")),
+            is_drm=bool(entry.get("is_drm")),
+        )
+        if tier == 0 and is_exact:
+            exact_tier0_count += 1
+
+    words = query.split()
+    return (
+        exact_tier0_count < 6
+        and 1 <= len(words) <= 2
+        and all(ch.isascii() and (ch.isalnum() or ch.isspace()) for ch in query)
+        and not query.lower().startswith("the ")
+        and count_unwanted_modifiers("", query) == 0
+    )
+
+
 class _QuietLogger:
     def debug(self, msg: str) -> None:
         pass
@@ -440,10 +565,17 @@ class _QuietLogger:
 class SoundCloudProvider(MusicProvider):
     name = "soundcloud"
 
-    def __init__(self, proxy_url: str | None = None) -> None:
+    def __init__(
+        self,
+        proxy_url: str | None = None,
+        api_client: SoundCloudApiClient | None = None,
+    ) -> None:
         self._proxy_url = proxy_url
+        self.api_client = api_client
 
-    def _search_sync(self, query: str, limit: int) -> list[Track]:
+    def _search_sync(
+        self, query: str, limit: int, filter_mode: str = "originals"
+    ) -> list[Track]:
         fetch_limit = max(40, min(limit * 2, 50))
         ydl_opts: dict = {
             "quiet": True,
@@ -461,46 +593,59 @@ class SoundCloudProvider(MusicProvider):
             info = ydl.extract_info(f"scsearch{fetch_limit}:{query}", download=False)
             entries: list[dict] = list((info or {}).get("entries") or [])
 
-            exact_tier0_count = 0
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                raw_title = str(entry.get("title") or "").strip()
-                if not raw_title:
-                    continue
-                raw_uploader = str(
-                    entry.get("artist")
-                    or entry.get("uploader")
-                    or entry.get("channel")
-                    or ""
-                ).strip()
-                tier, _score, is_exact = _score_soundcloud_entry(
-                    query,
-                    raw_title,
-                    raw_uploader,
-                    parse_duration(entry.get("duration")),
-                    view_count=_safe_int(entry.get("view_count")),
-                    like_count=_safe_int(entry.get("like_count")),
-                )
-                if tier == 0 and is_exact:
-                    exact_tier0_count += 1
-
-            words = query.split()
-            if (
-                exact_tier0_count < 6
-                and 1 <= len(words) <= 2
-                and all(ch.isascii() and (ch.isalnum() or ch.isspace()) for ch in query)
-                and not query.lower().startswith("the ")
-                and count_unwanted_modifiers("", query) == 0
-            ):
+            if _needs_supplemental_the_query(query, entries):
                 try:
                     the_info = ydl.extract_info(f"scsearch20:the {query}", download=False)
                     if the_info and "entries" in the_info:
                         entries.extend(the_info.get("entries") or [])
-                except Exception:
+                except Exception:  # noqa: BLE001
                     pass
 
-        return rank_soundcloud_entries(query, entries, limit, provider_name=self.name)
+        return rank_soundcloud_entries(
+            query, entries, limit, provider_name=self.name, filter_mode=filter_mode
+        )
 
-    async def search(self, query: str, limit: int = 24) -> list[Track]:
-        return await asyncio.to_thread(self._search_sync, query, limit)
+    async def _search_via_api(
+        self, query: str, limit: int, filter_mode: str = "originals"
+    ) -> list[Track]:
+        assert self.api_client is not None
+        fetch_limit = max(40, min(limit * 2, 50))
+
+        # Tailor query slightly when user explicitly clicks filter pill
+        search_q = query
+        if filter_mode == "remixes" and not _REMIX_BOOST_RE.search(query):
+            search_q = f"{query} remix"
+        elif filter_mode == "slowed" and not _SLOWED_BOOST_RE.search(query):
+            search_q = f"{query} slowed"
+        elif filter_mode == "sets" and not _ALLOW_LONG_RE.search(query):
+            search_q = f"{query} mix"
+
+        entries = await self.api_client.search_tracks(search_q, limit=fetch_limit)
+        if filter_mode == "originals" and _needs_supplemental_the_query(query, entries):
+            try:
+                extra = await self.api_client.search_tracks(f"the {query}", limit=20)
+                entries.extend(extra)
+            except Exception:  # noqa: BLE001
+                pass
+
+        return rank_soundcloud_entries(
+            query, entries, limit, provider_name=self.name, filter_mode=filter_mode
+        )
+
+    async def search(
+        self, query: str, limit: int = 24, filter_mode: str = "originals"
+    ) -> list[Track]:
+        if self.api_client is not None:
+            try:
+                tracks = await self._search_via_api(
+                    query, limit=limit, filter_mode=filter_mode
+                )
+                if tracks:
+                    return tracks
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning(
+                    "Direct SoundCloud API v2 search failed (%s); falling back to yt-dlp",
+                    exc,
+                )
+
+        return await asyncio.to_thread(self._search_sync, query, limit, filter_mode)

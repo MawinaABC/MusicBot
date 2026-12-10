@@ -1,4 +1,4 @@
-"""FFmpeg discovery and Telegram thumbnail conversion utilities."""
+"""FFmpeg discovery, studio ID3/MP4 tagging with cover art, and thumbnail utilities."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ import struct
 import threading
 from pathlib import Path
 
-from mutagen.id3 import ID3, ID3NoHeaderError, TIT2, TPE1
+from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TIT2, TPE1
 from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4, MP4Cover
 
 LOGGER = logging.getLogger(__name__)
 
@@ -48,6 +49,28 @@ def ensure_ffmpeg() -> str:
         _FFMPEG_DIR = str(Path(bundled).resolve().parent)
         LOGGER.info("Using static-ffmpeg at %s", _FFMPEG_DIR)
         return _FFMPEG_DIR
+
+
+def get_ffmpeg_bin() -> str:
+    """Return full executable path to ffmpeg (cross-platform Windows/Linux)."""
+    ffmpeg_dir = Path(ensure_ffmpeg())
+    candidate = ffmpeg_dir / (
+        "ffmpeg.exe" if (ffmpeg_dir / "ffmpeg.exe").exists() else "ffmpeg"
+    )
+    if candidate.exists():
+        return str(candidate)
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def get_ffprobe_bin() -> str:
+    """Return full executable path to ffprobe (cross-platform Windows/Linux)."""
+    ffmpeg_dir = Path(ensure_ffmpeg())
+    candidate = ffmpeg_dir / (
+        "ffprobe.exe" if (ffmpeg_dir / "ffprobe.exe").exists() else "ffprobe"
+    )
+    if candidate.exists():
+        return str(candidate)
+    return shutil.which("ffprobe") or "ffprobe"
 
 
 def is_telegram_ready_jpeg(data: bytes) -> bool:
@@ -103,8 +126,34 @@ def inspect_mp3_bytes(data: bytes) -> tuple[int, int]:
         return 0, 0
 
 
-def tag_mp3_bytes(data: bytes, title: str, artist: str) -> bytes:
-    """Write ID3v2.3 TIT2/TPE1 tags into MP3 bytes in memory (~2ms, zero disk I/O)."""
+def inspect_audio_file(file_path: Path) -> tuple[int, int, str]:
+    """Fast <2ms metadata probe returning (duration_sec, bitrate_kbps, codec_label)."""
+    suffix = file_path.suffix.lower()
+    try:
+        if suffix == ".mp3":
+            info = MP3(str(file_path)).info
+            dur = max(0, int(round(getattr(info, "length", 0) or 0)))
+            kbps = max(0, int(getattr(info, "bitrate", 0) or 0) // 1000)
+            return dur, kbps, "MP3"
+        if suffix in {".m4a", ".mp4", ".aac"}:
+            info = MP4(str(file_path)).info
+            dur = max(0, int(round(getattr(info, "length", 0) or 0)))
+            kbps = max(0, int(getattr(info, "bitrate", 0) or 0) // 1000)
+            return dur, kbps, "M4A"
+    except Exception:  # noqa: BLE001
+        pass
+    fallback_codec = suffix.lstrip(".").upper() or "AUDIO"
+    return 0, 0, fallback_codec
+
+
+def tag_mp3_bytes(
+    data: bytes,
+    title: str,
+    artist: str,
+    album: str | None = None,
+    cover_jpeg: bytes | None = None,
+) -> bytes:
+    """Write ID3v2.3 TIT2/TPE1/TALB/APIC tags into MP3 bytes in memory (~2ms)."""
     if not data:
         return data
     try:
@@ -117,6 +166,20 @@ def tag_mp3_bytes(data: bytes, title: str, artist: str) -> bytes:
         tags.delall("TPE1")
         tags.add(TIT2(encoding=3, text=title))
         tags.add(TPE1(encoding=3, text=artist))
+        if album:
+            tags.delall("TALB")
+            tags.add(TALB(encoding=3, text=album))
+        if cover_jpeg and cover_jpeg.startswith(b"\xff\xd8"):
+            tags.delall("APIC")
+            tags.add(
+                APIC(
+                    encoding=3,
+                    mime="image/jpeg",
+                    type=3,
+                    desc="Cover",
+                    data=cover_jpeg,
+                )
+            )
 
         buf.seek(0)
         tags.save(buf, v2_version=3)
@@ -126,18 +189,64 @@ def tag_mp3_bytes(data: bytes, title: str, artist: str) -> bytes:
         return data
 
 
+def tag_audio_file(
+    file_path: Path,
+    title: str,
+    artist: str,
+    album: str | None = None,
+    cover_jpeg: bytes | None = None,
+) -> None:
+    """Embed clean metadata + JPEG cover art into an MP3 or M4A file in-place (~3ms)."""
+    suffix = file_path.suffix.lower()
+    try:
+        if suffix == ".mp3":
+            try:
+                tags = ID3(str(file_path))
+            except ID3NoHeaderError:
+                tags = ID3()
+            tags.delall("TIT2")
+            tags.delall("TPE1")
+            tags.add(TIT2(encoding=3, text=title))
+            tags.add(TPE1(encoding=3, text=artist))
+            if album:
+                tags.delall("TALB")
+                tags.add(TALB(encoding=3, text=album))
+            if cover_jpeg and cover_jpeg.startswith(b"\xff\xd8"):
+                tags.delall("APIC")
+                tags.add(
+                    APIC(
+                        encoding=3,
+                        mime="image/jpeg",
+                        type=3,
+                        desc="Cover",
+                        data=cover_jpeg,
+                    )
+                )
+            tags.save(str(file_path), v2_version=3)
+        elif suffix in {".m4a", ".mp4"}:
+            audio = MP4(str(file_path))
+            if audio.tags is None:
+                audio.add_tags()
+            assert audio.tags is not None
+            audio.tags["\xa9nam"] = [title]
+            audio.tags["\xa9ART"] = [artist]
+            if album:
+                audio.tags["\xa9alb"] = [album]
+            if cover_jpeg and cover_jpeg.startswith(b"\xff\xd8"):
+                audio.tags["covr"] = [MP4Cover(cover_jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
+            audio.save()
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.debug("Audio file tagging skipped for %s: %s", file_path.name, exc)
+
+
 async def prepare_telegram_thumbnail(image_bytes: bytes) -> bytes | None:
-    """Convert arbitrary cover art (e.g. WebP) into a <=320x320 JPEG <=200 KB."""
+    """Convert arbitrary cover art (e.g. WebP/large PNG) into a <=320x320 JPEG <=200 KB."""
     if not image_bytes:
         return None
     if is_telegram_ready_jpeg(image_bytes):
         return image_bytes
     try:
-        ffmpeg_dir = ensure_ffmpeg()
-        ffmpeg_bin = str(Path(ffmpeg_dir) / "ffmpeg")
-        if not Path(ffmpeg_bin).exists():
-            ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
-
+        ffmpeg_bin = get_ffmpeg_bin()
         proc = await asyncio.create_subprocess_exec(
             ffmpeg_bin,
             "-hide_banner",
@@ -171,17 +280,14 @@ async def prepare_telegram_thumbnail(image_bytes: bytes) -> bytes | None:
 
 
 async def get_audio_duration(file_path: Path) -> int:
-    """Return rounded audio duration in seconds via ffprobe, or 0 on error."""
+    """Return rounded audio duration in seconds (fast mutagen first, ffprobe fallback)."""
+    dur, _kbps, _codec = inspect_audio_file(file_path)
+    if dur > 0:
+        return dur
     try:
-        ffmpeg_dir = Path(ensure_ffmpeg())
-        ffprobe_bin = ffmpeg_dir / (
-            "ffprobe.exe" if (ffmpeg_dir / "ffprobe.exe").exists() else "ffprobe"
-        )
-        if not ffprobe_bin.exists():
-            ffprobe_bin = Path(shutil.which("ffprobe") or "ffprobe")
-
+        ffprobe_bin = get_ffprobe_bin()
         proc = await asyncio.create_subprocess_exec(
-            str(ffprobe_bin),
+            ffprobe_bin,
             "-v",
             "error",
             "-show_entries",
@@ -208,14 +314,7 @@ async def transcode_mp3(
     artist: str,
 ) -> Path:
     """Re-encode an audio file to MP3 at the requested CBR bitrate with ID3 tags."""
-    ffmpeg_dir = ensure_ffmpeg()
-    ffmpeg_bin = str(
-        Path(ffmpeg_dir)
-        / ("ffmpeg.exe" if (Path(ffmpeg_dir) / "ffmpeg.exe").exists() else "ffmpeg")
-    )
-    if not Path(ffmpeg_bin).exists():
-        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
-
+    ffmpeg_bin = get_ffmpeg_bin()
     proc = await asyncio.create_subprocess_exec(
         ffmpeg_bin,
         "-y",
@@ -229,6 +328,8 @@ async def transcode_mp3(
         "libmp3lame",
         "-b:a",
         f"{quality}k",
+        "-compression_level",
+        "9",
         "-metadata",
         f"title={title}",
         "-metadata",
@@ -251,14 +352,7 @@ async def transcode_mp3_bytes(
     artist: str,
 ) -> bytes:
     """Fast-transcode MP3 bytes via ffmpeg pipe:0 -> pipe:1 with compression_level 9."""
-    ffmpeg_dir = ensure_ffmpeg()
-    ffmpeg_bin = str(
-        Path(ffmpeg_dir)
-        / ("ffmpeg.exe" if (Path(ffmpeg_dir) / "ffmpeg.exe").exists() else "ffmpeg")
-    )
-    if not Path(ffmpeg_bin).exists():
-        ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
-
+    ffmpeg_bin = get_ffmpeg_bin()
     proc = await asyncio.create_subprocess_exec(
         ffmpeg_bin,
         "-hide_banner",

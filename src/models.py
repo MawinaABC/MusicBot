@@ -1,10 +1,10 @@
-"""Domain models and formatting helpers."""
+"""Domain models, constants, and formatting helpers."""
 
 from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ALLOWED_QUALITIES: tuple[int, ...] = (128, 192, 320)
@@ -17,6 +17,37 @@ QUALITY_LABELS: dict[int, str] = {
 
 PROVIDER_LABELS: dict[str, str] = {
     "soundcloud": "SoundCloud",
+}
+
+SEARCH_FILTERS: tuple[tuple[str, str], ...] = (
+    ("originals", "🎵 Оригиналы"),
+    ("remixes", "🎛 Ремиксы"),
+    ("slowed", "🌙 Slowed"),
+    ("sets", "🎧 Сеты"),
+)
+
+SEARCH_FILTER_KEYS: frozenset[str] = frozenset(k for k, _ in SEARCH_FILTERS)
+
+CHART_GENRES: tuple[tuple[str, str, str], ...] = (
+    ("all", "🌍 Все", "soundcloud:genres:all-music"),
+    ("hiphop", "🎤 Hip-Hop", "soundcloud:genres:hiphoprap"),
+    ("pop", "💫 Pop", "soundcloud:genres:pop"),
+    ("elec", "🎹 Electronic", "soundcloud:genres:electronic"),
+    ("rock", "🎸 Rock", "soundcloud:genres:rock"),
+)
+
+CHART_GENRE_MAP: dict[str, tuple[str, str]] = {
+    slug: (label, urn) for slug, label, urn in CHART_GENRES
+}
+
+FX_PRESETS: dict[str, tuple[str, str]] = {
+    "slowed": ("🌙 Slowed + Reverb", "Slowed + Reverb"),
+    "nightcore": ("⚡ Nightcore / Sped Up", "Nightcore"),
+    "bass": ("🔊 Bass Boost", "Bass Boost"),
+    "8d": ("🎧 8D Audio", "8D Audio"),
+    "voice": ("🎤 В голосовое (OGG)", "Voice"),
+    "trim30": ("✂️ Рингтон 0:00–0:30", "Ringtone 0:00-0:30"),
+    "trimmid": ("✂️ Рингтон (середина 30с)", "Ringtone Mid 30s"),
 }
 
 _FP_NOISE_RE = re.compile(
@@ -76,11 +107,27 @@ def parse_duration(value: object) -> int:
 
 
 def sanitize_filename(name: str, max_len: int = 80) -> str:
-    """Strip unsafe filesystem characters for clean MP3 filenames."""
+    """Strip unsafe filesystem characters for clean audio filenames."""
     cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", name).strip(" ._")
     if not cleaned:
         return "track"
     return cleaned[:max_len]
+
+
+def format_compact_count(count: int) -> str:
+    """Format large play/like counts cleanly (e.g. 1.2M, 45.3K)."""
+    if count >= 1_000_000:
+        return f"{count / 1_000_000:.1f}M"
+    if count >= 1_000:
+        return f"{count / 1_000:.1f}K"
+    return str(count)
+
+
+def render_progress_bar(fraction: float, width: int = 10) -> str:
+    """Render a sleek unicode progress bar for Telegram status messages."""
+    clamped = max(0.0, min(1.0, fraction))
+    filled = int(round(clamped * width))
+    return "█" * filled + "░" * (width - filled)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +142,12 @@ class Track:
     thumbnail_url: str | None = None
     album: str | None = None
     extra_urls: tuple[str, ...] = ()
+    artist_id: str | None = None
+    genre: str | None = None
+    play_count: int = 0
+    like_count: int = 0
+    stream_url: str | None = None
+    is_drm: bool = False
 
     @property
     def display_name(self) -> str:
@@ -113,3 +166,55 @@ class DownloadResult:
     file_size: int = 0
     duration: int = 0
     temp_dir: Path | None = None
+    actual_bitrate: int = 0
+    codec: str = ""
+    fallback_note: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UserSettings:
+    user_id: int
+    quality: int = 192
+    auto_clean: bool = True
+    quick_download: bool = False
+    show_track_actions: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class Playlist:
+    id: int
+    share_code: str
+    user_id: int
+    name: str
+    track_count: int = 0
+    created_at: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SearchResult:
+    tracks: list[Track]
+    provider: str = "soundcloud"
+    effective_query: str = ""
+    corrected_from: str | None = None
+    filter_mode: str = "originals"
+    source_label: str | None = None
+    allow_batch: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LyricsResult:
+    track_name: str
+    artist_name: str
+    plain_lyrics: str
+    synced_lyrics: str | None = None
+    source: str = "LRCLIB"
+
+
+@dataclass(frozen=True, slots=True)
+class UserStats:
+    total_downloads: int = 0
+    unique_tracks: int = 0
+    favorites_count: int = 0
+    playlists_count: int = 0
+    top_artists: tuple[tuple[str, int], ...] = field(default_factory=tuple)
+    total_cached_tracks: int = 0
