@@ -1,7 +1,8 @@
-"""Search, URL resolution, Shazam recognition, filters, 1-click/card download, and batching."""
+"""Zero-flicker search, link handling, song recognition, filters, and 1-tap instant downloads."""
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import shutil
@@ -9,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from aiogram import F, Router
+from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -21,13 +23,11 @@ from src.handlers.delivery import (
     deliver_batch,
     deliver_track,
 )
-from src.handlers.start import format_track_card
-from src.keyboards import build_search_keyboard, build_track_quality_keyboard
+from src.keyboards import build_search_keyboard
 from src.models import (
-    ALLOWED_QUALITIES,
-    PROVIDER_LABELS,
     SEARCH_FILTER_KEYS,
     SEARCH_FILTERS,
+    TARGET_QUALITY,
 )
 from src.music_service import MusicService
 from src.query_intel import extract_first_url
@@ -38,23 +38,22 @@ LOGGER = logging.getLogger(__name__)
 
 router = Router(name="search")
 
-# Preserve helper alias for any existing internal callers
 _cleanup_chat_messages = cleanup_chat_messages
 
 
 def _format_search_header(
     query: str,
-    provider: str,
-    total: int,
-    page: int,
-    page_size: int,
+    provider: str = "",
+    total: int = 0,
+    page: int = 0,
+    page_size: int = 6,
     *,
     corrected_from: str | None = None,
     source_label: str | None = None,
     filter_mode: str = "originals",
-    quick_download: bool = False,
+    quick_download: bool = True,
 ) -> str:
-    provider_label = PROVIDER_LABELS.get(provider, provider)
+    _ = (provider, quick_download)
     total_pages = max(1, (total + page_size - 1) // page_size)
     filter_map = dict(SEARCH_FILTERS)
     filter_lbl = filter_map.get(filter_mode, "🎵 Оригиналы")
@@ -63,20 +62,16 @@ def _format_search_header(
     if source_label:
         lines.append(f"<b>{html.escape(source_label)}</b>")
     else:
-        lines.append(f"🔎 <b>Поиск:</b> <code>{html.escape(query)}</code>")
+        lines.append(f"🔎 <b>{html.escape(query)}</b>")
     if corrected_from:
         lines.append(
-            f"💡 <i>Исправлена раскладка с «{html.escape(corrected_from)}»</i>"
+            f"💡 <i>Показаны результаты для «{html.escape(query)}»</i>"
         )
     lines.append(
-        f"📡 {html.escape(provider_label)} · {filter_lbl} · Найдено: <b>{total}</b> "
-        f"(стр. {page + 1}/{total_pages})"
+        f"{filter_lbl} · Найдено: <b>{total}</b> (стр. {page + 1}/{total_pages})"
     )
     lines.append("")
-    if quick_download:
-        lines.append("⚡ Нажмите на трек — скачается <b>сразу в 1 клик</b> (⚡ = из кэша):")
-    else:
-        lines.append("Нажмите на трек, чтобы выбрать качество (⚡ = мгновенно из кэша):")
+    lines.append("Нажмите на трек, чтобы скачать:")
     return "\n".join(lines)
 
 
@@ -104,26 +99,62 @@ async def run_search_and_reply(
         return
 
     is_url = bool(extract_first_url(clean_query))
-    status_text = (
-        "🔗 Распознаю ссылку и ищу трек..."
-        if is_url
-        else f"🔎 Ищу: <code>{html.escape(clean_query)}</code>..."
-    )
-    status_msg = await message.answer(status_text)
-    await storage.track_cleanup_messages(
-        message.chat.id, [message.message_id, status_msg.message_id], user_id=user_id
-    )
+    status_msg: Message | None = None
 
-    try:
-        res = await music_service.search_rich(
+    # Fast-path 1: RAM cache hit -> zero flicker, 1 single Telegram call!
+    cached_res = (
+        music_service.get_cached_search_if_ready(
             clean_query, limit=settings.search_limit
         )
-    except Exception as exc:  # noqa: BLE001
-        LOGGER.exception("Search failed for %r", clean_query)
-        await status_msg.edit_text(
-            f"❌ Не удалось выполнить поиск ({html.escape(str(exc))}). Попробуйте чуть позже."
+        if not is_url
+        else None
+    )
+
+    if cached_res is not None:
+        res = cached_res
+    else:
+        # Fire typing indicator & start search immediately in parallel
+        try:
+            await message.bot.send_chat_action(
+                chat_id=message.chat.id, action=ChatAction.TYPING
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+        search_task = asyncio.create_task(
+            music_service.search_rich(clean_query, limit=settings.search_limit)
         )
-        return
+        if is_url:
+            status_msg = await message.answer("🔗 Открываю ссылку и ищу трек...")
+            await storage.track_cleanup_messages(
+                message.chat.id, [message.message_id, status_msg.message_id], user_id=user_id
+            )
+        else:
+            # Wait briefly (650ms): fast API searches reply in 1 message without status flicker!
+            done, _pending = await asyncio.wait({search_task}, timeout=0.65)
+            if not done:
+                status_msg = await message.answer(
+                    f"🔎 Ищу: <b>{html.escape(clean_query)}</b>..."
+                )
+                await storage.track_cleanup_messages(
+                    message.chat.id,
+                    [message.message_id, status_msg.message_id],
+                    user_id=user_id,
+                )
+
+        try:
+            res = await search_task
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("Search failed for %r", clean_query)
+            err_text = "❌ Не удалось выполнить поиск. Попробуйте ещё раз чуть позже."
+            if status_msg is not None:
+                await status_msg.edit_text(err_text)
+            else:
+                sent = await message.answer(err_text)
+                await storage.track_cleanup_messages(
+                    message.chat.id, [message.message_id, sent.message_id], user_id=user_id
+                )
+            return
 
     tracks = res.tracks
     if not tracks:
@@ -132,7 +163,7 @@ async def run_search_and_reply(
                 inline_keyboard=[
                     [
                         InlineKeyboardButton(
-                            text="📝 Найти по тексту песни",
+                            text="📝 Найти по словам песни",
                             callback_data="lyr:hint",
                         )
                     ]
@@ -141,49 +172,44 @@ async def run_search_and_reply(
             if not is_url
             else None
         )
-        await status_msg.edit_text(
-            f"😔 По запросу <code>{html.escape(clean_query)}</code> ничего не найдено.\n"
-            "Попробуйте указать только название / автора или воспользуйтесь командой <code>/lyrics строчка из песни</code>.",
-            reply_markup=kb,
+        empty_text = (
+            f"😔 По запросу <b>{html.escape(clean_query)}</b> ничего не найдено.\n"
+            "Попробуйте написать иначе или найдите песню по строчке: <code>/lyrics строчка из песни</code>."
         )
+        if status_msg is not None:
+            await status_msg.edit_text(empty_text, reply_markup=kb)
+        else:
+            sent = await message.answer(empty_text, reply_markup=kb)
+            await storage.track_cleanup_messages(
+                message.chat.id, [message.message_id, sent.message_id], user_id=user_id
+            )
         return
 
-    if not is_url and res.effective_query:
-        await storage.record_search_query(user_id, res.effective_query)
+    # Run history recording + user settings lookup concurrently
+    history_coro = (
+        storage.record_search_query(user_id, res.effective_query)
+        if (not is_url and res.effective_query)
+        else asyncio.sleep(0)
+    )
+    _, user_cfg = await asyncio.gather(
+        history_coro,
+        storage.get_user_settings(user_id, TARGET_QUALITY),
+    )
 
-    user_cfg = await storage.get_user_settings(user_id, settings.default_quality)
-
-    # Single resolved track from a direct SoundCloud track URL -> instant card or 1-click download!
-    if is_url and len(tracks) == 1 and not res.allow_batch:
+    # Single resolved track from a direct URL -> instant 1-tap delivery!
+    if is_url and len(tracks) == 1 and not res.allow_batch and downloader is not None:
         track = tracks[0]
-        if user_cfg.quick_download and downloader is not None:
-            await deliver_track(
-                message=message,
-                bot=message.bot,
-                user_id=user_id,
-                track=track,
-                quality=user_cfg.quality,
-                storage=storage,
-                downloader=downloader,
-                settings=settings,
-                music_service=music_service,
-                card_msg_id=status_msg.message_id,
-            )
-            return
-        cached = await storage.get_cached_qualities_for_track(track)
-        is_fav = await storage.is_favorite(user_id, track.key)
-        if downloader is not None:
-            downloader.prefetch_thumbnail(track)
-        await status_msg.edit_text(
-            format_track_card(track, user_cfg.quality, cached),
-            reply_markup=build_track_quality_keyboard(
-                track_key=track.key,
-                default_quality=user_cfg.quality,
-                cached_qualities=cached,
-                auto_clean=user_cfg.auto_clean,
-                is_fav=is_fav,
-                has_artist=bool(track.artist),
-            ),
+        await deliver_track(
+            message=message,
+            bot=message.bot,
+            user_id=user_id,
+            track=track,
+            quality=TARGET_QUALITY,
+            storage=storage,
+            downloader=downloader,
+            settings=settings,
+            music_service=music_service,
+            card_msg_id=status_msg.message_id if status_msg else None,
         )
         return
 
@@ -196,35 +222,35 @@ async def run_search_and_reply(
         allow_batch=res.allow_batch,
         source_label=res.source_label,
     )
-    cached_map = await storage.get_any_cached_audio_batch(tracks, user_cfg.quality)
 
-    await status_msg.edit_text(
-        _format_search_header(
-            res.effective_query or clean_query,
-            res.provider,
-            len(tracks),
-            page=0,
-            page_size=settings.page_size,
-            corrected_from=res.corrected_from,
-            source_label=res.source_label,
-            filter_mode=res.filter_mode,
-            quick_download=user_cfg.quick_download,
-        ),
-        reply_markup=build_search_keyboard(
-            sid=sid,
-            tracks=tracks,
-            page=0,
-            page_size=settings.page_size,
-            provider=res.provider,
-            default_quality=user_cfg.quality,
-            auto_clean=user_cfg.auto_clean,
-            cached_keys=set(cached_map.keys()),
-            filter_mode=res.filter_mode,
-            show_filters=not res.allow_batch,
-            allow_batch=res.allow_batch,
-            quick_download=user_cfg.quick_download,
-        ),
+    header = _format_search_header(
+        res.effective_query or clean_query,
+        res.provider,
+        len(tracks),
+        page=0,
+        page_size=settings.page_size,
+        corrected_from=res.corrected_from,
+        source_label=res.source_label,
+        filter_mode=res.filter_mode,
     )
+    kb = build_search_keyboard(
+        sid=sid,
+        tracks=tracks,
+        page=0,
+        page_size=settings.page_size,
+        auto_clean=user_cfg.auto_clean,
+        filter_mode=res.filter_mode,
+        show_filters=not res.allow_batch,
+        allow_batch=res.allow_batch,
+    )
+
+    if status_msg is not None:
+        await status_msg.edit_text(header, reply_markup=kb)
+    else:
+        sent = await message.answer(header, reply_markup=kb)
+        await storage.track_cleanup_messages(
+            message.chat.id, [message.message_id, sent.message_id], user_id=user_id
+        )
 
 
 @router.message(Command("search"))
@@ -239,7 +265,7 @@ async def cmd_search(
     query = (command.args or "").strip()
     user_id = message.from_user.id if message.from_user else 0
     if not query:
-        sent = await message.answer("Использование: <code>/search Кукушка Кино</code>")
+        sent = await message.answer("Напишите название песни или исполнителя, например: <code>Кино Кукушка</code>")
         await storage.track_cleanup_messages(
             message.chat.id, [message.message_id, sent.message_id], user_id=user_id
         )
@@ -258,7 +284,7 @@ async def on_audio_recognize(
     downloader: Downloader,
     recognizer: AudioRecognizer | None = None,
 ) -> None:
-    """Shazam-style recognition for incoming voice messages, video notes, or short audio clips."""
+    """Song recognition for incoming voice messages, video notes, or short audio clips."""
     user_id = message.from_user.id if message.from_user else 0
     if recognizer is None or not recognizer.enabled:
         return
@@ -267,15 +293,14 @@ async def on_audio_recognize(
     if media is None:
         return
 
-    # Skip giant full songs forwarded as audio unless reasonably sized (<= 15 MB)
     if (getattr(media, "file_size", 0) or 0) > 15 * 1024 * 1024:
-        sent = await message.answer("⚠️ Для распознавания (Shazam) отправьте фрагмент до 15 МБ.")
+        sent = await message.answer("⚠️ Отправьте фрагмент до 15 МБ, чтобы я мог узнать песню.")
         await storage.track_cleanup_messages(
             message.chat.id, [message.message_id, sent.message_id], user_id=user_id
         )
         return
 
-    status_msg = await message.answer("🎙 Слушаю фрагмент и распознаю песню (Shazam)...")
+    status_msg = await message.answer("🎙 Слушаю фрагмент...")
     await storage.track_cleanup_messages(
         message.chat.id, [message.message_id, status_msg.message_id], user_id=user_id
     )
@@ -295,37 +320,40 @@ async def on_audio_recognize(
 
     if recognized is None:
         await status_msg.edit_text(
-            "🤷 Не удалось распознать песню по этому фрагменту.\n"
+            "🤷 Не удалось узнать песню по этому фрагменту.\n"
             "Попробуйте записать 5–10 секунд ближе к источнику звука без лишнего шума."
         )
         return
 
+    # Start searching right away while updating the status card!
+    search_task = asyncio.create_task(
+        music_service.search(
+            recognized.search_query, limit=min(settings.search_limit, 12)
+        )
+    )
     await status_msg.edit_text(
-        f"🎯 <b>Распознано (Shazam):</b>\n"
+        f"🎯 <b>Песня найдена:</b>\n"
         f"🎵 <b>{html.escape(recognized.title)}</b>\n"
         f"👤 {html.escape(recognized.artist)}\n\n"
-        "🔎 Ищу полную версию в SoundCloud..."
+        "🔎 Загружаю варианты..."
     )
 
-    tracks, provider = await music_service.search(
-        recognized.search_query, limit=min(settings.search_limit, 12)
-    )
+    tracks, provider = await search_task
     if not tracks:
         await status_msg.edit_text(
-            f"🎯 Распознано: <b>{html.escape(recognized.artist)} — {html.escape(recognized.title)}</b>\n"
-            "😔 Но в SoundCloud этот трек найти не удалось."
+            f"🎯 Узнал песню: <b>{html.escape(recognized.artist)} — {html.escape(recognized.title)}</b>\n"
+            "😔 К сожалению, этот трек сейчас недоступен для скачивания."
         )
         return
 
-    user_cfg = await storage.get_user_settings(user_id, settings.default_quality)
+    user_cfg = await storage.get_user_settings(user_id, TARGET_QUALITY)
     sid = await storage.create_search_session(
         user_id=user_id,
         query=recognized.search_query,
         provider=provider,
         track_keys=[t.key for t in tracks],
-        source_label=f"🎙 Shazam · {recognized.artist} — {recognized.title}",
+        source_label=f"🎙 {recognized.artist} — {recognized.title}",
     )
-    cached_map = await storage.get_any_cached_audio_batch(tracks, user_cfg.quality)
     await status_msg.edit_text(
         _format_search_header(
             recognized.search_query,
@@ -333,19 +361,14 @@ async def on_audio_recognize(
             len(tracks),
             page=0,
             page_size=settings.page_size,
-            source_label=f"🎙 Shazam · {recognized.artist} — {recognized.title}",
-            quick_download=user_cfg.quick_download,
+            source_label=f"🎙 {recognized.artist} — {recognized.title}",
         ),
         reply_markup=build_search_keyboard(
             sid=sid,
             tracks=tracks,
             page=0,
             page_size=settings.page_size,
-            provider=provider,
-            default_quality=user_cfg.quality,
             auto_clean=user_cfg.auto_clean,
-            cached_keys=set(cached_map.keys()),
-            quick_download=user_cfg.quick_download,
         ),
     )
 
@@ -393,15 +416,14 @@ async def cb_paginate(
         )
         return
 
-    tracks = await storage.get_tracks_by_keys(session.track_keys)
+    tracks, user_cfg = await asyncio.gather(
+        storage.get_tracks_by_keys(session.track_keys),
+        storage.get_user_settings(callback.from_user.id, TARGET_QUALITY),
+    )
     if not tracks:
         await callback.answer("Треки не найдены.", show_alert=True)
         return
 
-    user_cfg = await storage.get_user_settings(
-        callback.from_user.id, settings.default_quality
-    )
-    cached_map = await storage.get_any_cached_audio_batch(tracks, user_cfg.quality)
     try:
         await callback.message.edit_text(
             _format_search_header(
@@ -412,21 +434,16 @@ async def cb_paginate(
                 page_size=settings.page_size,
                 source_label=session.source_label,
                 filter_mode=session.filter_mode,
-                quick_download=user_cfg.quick_download,
             ),
             reply_markup=build_search_keyboard(
                 sid=sid,
                 tracks=tracks,
                 page=page,
                 page_size=settings.page_size,
-                provider=session.provider,
-                default_quality=user_cfg.quality,
                 auto_clean=user_cfg.auto_clean,
-                cached_keys=set(cached_map.keys()),
                 filter_mode=session.filter_mode,
                 show_filters=not session.allow_batch,
                 allow_batch=session.allow_batch,
-                quick_download=user_cfg.quick_download,
             ),
         )
     except TelegramBadRequest:
@@ -456,26 +473,25 @@ async def cb_filter_search(
 
     session = await storage.get_search_session_full(sid)
     if not session:
-        await callback.answer("Сессия поиска устарела.", show_alert=True)
+        await callback.answer("Результаты поиска устарели.", show_alert=True)
         return
 
     if mode == session.filter_mode:
         await callback.answer()
         return
 
-    await callback.answer("🔄 Применяю фильтр...")
+    await callback.answer("🔄 Обновляю список...")
     tracks, provider = await music_service.search(
         session.query, limit=settings.search_limit, filter_mode=mode
     )
     if not tracks:
-        await callback.answer("По этому фильтру треков не найдено.", show_alert=True)
+        await callback.answer("По этому фильтру ничего не найдено.", show_alert=True)
         return
 
-    await storage.update_search_session(sid, [t.key for t in tracks], mode)
-    user_cfg = await storage.get_user_settings(
-        callback.from_user.id, settings.default_quality
+    _, user_cfg = await asyncio.gather(
+        storage.update_search_session(sid, [t.key for t in tracks], mode),
+        storage.get_user_settings(callback.from_user.id, TARGET_QUALITY),
     )
-    cached_map = await storage.get_any_cached_audio_batch(tracks, user_cfg.quality)
     try:
         await callback.message.edit_text(
             _format_search_header(
@@ -486,21 +502,16 @@ async def cb_filter_search(
                 page_size=settings.page_size,
                 source_label=session.source_label,
                 filter_mode=mode,
-                quick_download=user_cfg.quick_download,
             ),
             reply_markup=build_search_keyboard(
                 sid=sid,
                 tracks=tracks,
                 page=0,
                 page_size=settings.page_size,
-                provider=provider,
-                default_quality=user_cfg.quality,
                 auto_clean=user_cfg.auto_clean,
-                cached_keys=set(cached_map.keys()),
                 filter_mode=mode,
                 show_filters=not session.allow_batch,
                 allow_batch=session.allow_batch,
-                quick_download=user_cfg.quick_download,
             ),
         )
     except TelegramBadRequest:
@@ -515,6 +526,7 @@ async def cb_select_track(
     settings: Settings,
     music_service: MusicService | None = None,
 ) -> None:
+    """Instant 1-tap track delivery at maximum available quality (no quality picker)."""
     if not callback.message or not callback.data:
         await callback.answer()
         return
@@ -528,7 +540,7 @@ async def cb_select_track(
     session = await storage.get_search_session(sid)
     if not session:
         await callback.answer(
-            "Сессия поиска устарела. Отправьте запрос заново.", show_alert=True
+            "Результаты поиска устарели. Отправьте запрос заново.", show_alert=True
         )
         return
 
@@ -542,54 +554,26 @@ async def cb_select_track(
         await callback.answer("Трек не найден.", show_alert=True)
         return
 
-    user_id = callback.from_user.id
-    user_cfg = await storage.get_user_settings(user_id, settings.default_quality)
-
-    # Turbo 1-Click Mode: download immediately in default quality!
-    if user_cfg.quick_download:
-        if track.duration and track.duration > settings.max_duration_sec:
-            await callback.answer(
-                f"Трек длиннее лимита ({settings.max_duration_sec // 60} мин).",
-                show_alert=True,
-            )
-            return
-        await callback.answer(f"⚡ Загружаю ({user_cfg.quality} kbps)...")
-        await deliver_track(
-            message=callback.message,
-            bot=callback.bot,
-            user_id=user_id,
-            track=track,
-            quality=user_cfg.quality,
-            storage=storage,
-            downloader=downloader,
-            settings=settings,
-            music_service=music_service,
-            card_msg_id=getattr(callback.message, "message_id", None),
+    if track.duration and track.duration > settings.max_duration_sec:
+        await callback.answer(
+            f"Трек слишком длинный (лимит {settings.max_duration_sec // 60} мин).",
+            show_alert=True,
         )
         return
 
-    page = idx // settings.page_size
-    cached = await storage.get_cached_qualities_for_track(track)
-    is_fav = await storage.is_favorite(user_id, track.key)
-    downloader.prefetch_thumbnail(track)
-
-    try:
-        await callback.message.edit_text(
-            format_track_card(track, user_cfg.quality, cached),
-            reply_markup=build_track_quality_keyboard(
-                track_key=track.key,
-                default_quality=user_cfg.quality,
-                cached_qualities=cached,
-                sid=sid,
-                page=page,
-                auto_clean=user_cfg.auto_clean,
-                is_fav=is_fav,
-                has_artist=bool(track.artist),
-            ),
-        )
-    except TelegramBadRequest:
-        pass
-    await callback.answer()
+    await callback.answer("⬇️ Загружаю трек...")
+    await deliver_track(
+        message=callback.message,
+        bot=callback.bot,
+        user_id=callback.from_user.id,
+        track=track,
+        quality=TARGET_QUALITY,
+        storage=storage,
+        downloader=downloader,
+        settings=settings,
+        music_service=music_service,
+        card_msg_id=getattr(callback.message, "message_id", None),
+    )
 
 
 @router.callback_query(F.data.startswith("tc:s:") | F.data.startswith("tc:t:"))
@@ -604,9 +588,8 @@ async def cb_toggle_auto_clean(
     kind = parts[1]
     user_id = callback.from_user.id
     new_state = await storage.toggle_user_auto_clean(
-        user_id, default_quality=settings.default_quality
+        user_id, default_quality=TARGET_QUALITY
     )
-    user_cfg = await storage.get_user_settings(user_id, settings.default_quality)
 
     if kind == "s" and len(parts) == 4 and parts[3].isdigit():
         sid, page = parts[2], int(parts[3])
@@ -614,9 +597,6 @@ async def cb_toggle_auto_clean(
         if session:
             tracks = await storage.get_tracks_by_keys(session.track_keys)
             if tracks:
-                cached_map = await storage.get_any_cached_audio_batch(
-                    tracks, user_cfg.quality
-                )
                 try:
                     await callback.message.edit_reply_markup(
                         reply_markup=build_search_keyboard(
@@ -624,44 +604,14 @@ async def cb_toggle_auto_clean(
                             tracks=tracks,
                             page=page,
                             page_size=settings.page_size,
-                            provider=session.provider,
-                            default_quality=user_cfg.quality,
                             auto_clean=new_state,
-                            cached_keys=set(cached_map.keys()),
                             filter_mode=session.filter_mode,
                             show_filters=not session.allow_batch,
                             allow_batch=session.allow_batch,
-                            quick_download=user_cfg.quick_download,
                         )
                     )
                 except TelegramBadRequest:
                     pass
-    elif kind == "t" and len(parts) >= 3:
-        track_key = parts[2]
-        sid = parts[3] if len(parts) >= 5 else None
-        page = int(parts[4]) if len(parts) >= 5 and parts[4].isdigit() else 0
-        track = await storage.get_track(track_key)
-        cached = (
-            await storage.get_cached_qualities_for_track(track)
-            if track
-            else set()
-        )
-        is_fav = await storage.is_favorite(user_id, track_key)
-        try:
-            await callback.message.edit_reply_markup(
-                reply_markup=build_track_quality_keyboard(
-                    track_key=track_key,
-                    default_quality=user_cfg.quality,
-                    cached_qualities=cached,
-                    sid=sid,
-                    page=page,
-                    auto_clean=new_state,
-                    is_fav=is_fav,
-                    has_artist=bool(track and track.artist),
-                )
-            )
-        except TelegramBadRequest:
-            pass
 
     await callback.answer(
         "🧹 Чистый чат включён" if new_state else "🧹 Чистый чат отключён"
@@ -686,7 +636,7 @@ async def cb_batch_download_page(
     sid, page = parts[1], int(parts[2])
     session = await storage.get_search_session_full(sid)
     if not session:
-        await callback.answer("Сессия устарела.", show_alert=True)
+        await callback.answer("Результаты поиска устарели.", show_alert=True)
         return
     tracks = await storage.get_tracks_by_keys(session.track_keys)
     start = page * settings.page_size
@@ -695,7 +645,7 @@ async def cb_batch_download_page(
         await callback.answer("На странице нет треков.", show_alert=True)
         return
 
-    await callback.answer(f"📦 Запускаю загрузку {len(page_tracks)} треков...")
+    await callback.answer(f"📦 Загружаю {len(page_tracks)} треков...")
     await deliver_batch(
         message=callback.message,
         bot=callback.bot,
@@ -727,19 +677,17 @@ async def cb_download_track(
     settings: Settings,
     music_service: MusicService | None = None,
 ) -> None:
+    """Handle direct & legacy dl:<track_key>:<quality> callbacks in max available quality."""
     if not callback.message or not callback.data:
         await callback.answer()
         return
 
     parts = callback.data.split(":")
-    if len(parts) != 3 or not parts[2].isdigit():
+    if len(parts) < 2:
         await callback.answer("Некорректный запрос.", show_alert=True)
         return
 
-    track_key, quality = parts[1], int(parts[2])
-    if quality not in ALLOWED_QUALITIES:
-        quality = settings.default_quality
-
+    track_key = parts[1]
     track = await storage.get_track(track_key)
     if not track:
         await callback.answer(
@@ -749,23 +697,19 @@ async def cb_download_track(
 
     if track.duration and track.duration > settings.max_duration_sec:
         await callback.answer(
-            f"Трек длиннее лимита ({settings.max_duration_sec // 60} мин).",
+            f"Трек слишком длинный (лимит {settings.max_duration_sec // 60} мин).",
             show_alert=True,
         )
         return
 
-    cached_file_id = await storage.get_cached_audio_for_track(track, quality)
-    if cached_file_id:
-        await callback.answer("⚡ Отправляю из кэша...")
-    else:
-        await callback.answer(f"⏳ Скачиваю в {quality} kbps...")
+    await callback.answer("⬇️ Загружаю трек...")
 
     await deliver_track(
         message=callback.message,
         bot=callback.bot,
         user_id=callback.from_user.id,
         track=track,
-        quality=quality,
+        quality=TARGET_QUALITY,
         storage=storage,
         downloader=downloader,
         settings=settings,

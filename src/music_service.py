@@ -63,6 +63,24 @@ class MusicService:
     def search_cache_size(self) -> int:
         return len(self._search_cache)
 
+    def get_cached_search_if_ready(
+        self, query: str, limit: int = 24, filter_mode: str = "originals"
+    ) -> SearchResult | None:
+        """Return an instant RAM-cached SearchResult when available (zero-flicker UX)."""
+        clean_query = " ".join((query or "").strip().split())
+        if not clean_query or extract_first_url(clean_query):
+            return None
+        mode = filter_mode if filter_mode in SEARCH_FILTER_KEYS else "originals"
+        hit, cached = self._search_cache.get((clean_query.lower(), mode, limit))
+        if hit and cached:
+            return SearchResult(
+                tracks=list(cached),
+                provider="soundcloud",
+                effective_query=clean_query,
+                filter_mode=mode,
+            )
+        return None
+
     async def _cached_sc_search(
         self, query: str, limit: int, filter_mode: str = "originals"
     ) -> list[Track]:
@@ -179,7 +197,7 @@ class MusicService:
                 tracks=tracks,
                 provider="soundcloud",
                 effective_query=resolved.label,
-                source_label=f"🔗 SoundCloud · {resolved.label}",
+                source_label=f"🔗 {resolved.label}",
                 allow_batch=is_collection,
             )
 
@@ -294,8 +312,10 @@ class MusicService:
 
     async def build_my_wave(self, user_id: int, limit: int = 24) -> list[Track]:
         """Build a personalized 'My Wave' recommendation mix from favorites & history."""
-        favs = await self.storage.get_favorites(user_id, limit=20)
-        hist = await self.storage.get_user_history(user_id, limit=15)
+        favs, hist = await asyncio.gather(
+            self.storage.get_favorites(user_id, limit=20),
+            self.storage.get_user_history(user_id, limit=15),
+        )
         pool: list[Track] = []
         seen_seed: set[str] = set()
         for t in [*favs, *hist]:

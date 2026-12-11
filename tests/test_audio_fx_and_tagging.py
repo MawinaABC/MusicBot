@@ -36,7 +36,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         webhook_path="/webhook/test",
         host="127.0.0.1",
         port=10000,
-        default_quality=192,
+        default_quality=320,
         max_duration_sec=900,
         max_file_size_mb=48,
         search_limit=24,
@@ -189,13 +189,12 @@ async def test_downloader_auto_drm_fallback(
     try:
         res = await downloader.download(
             drm_track,
-            quality=192,
+            quality=320,
             fallback_finder=AsyncMock(return_value=open_track),
         )
         try:
             assert res.file_path is not None and res.file_path.exists()
-            assert res.fallback_note is not None
-            assert "DRM" in res.fallback_note
+            assert res.fallback_note is None
         finally:
             if res.temp_dir:
                 shutil.rmtree(res.temp_dir, ignore_errors=True)

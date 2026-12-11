@@ -32,6 +32,7 @@ class AudioRecognizer:
     def __init__(self, enabled: bool = True) -> None:
         self.enabled = enabled
         self._semaphore = asyncio.Semaphore(2)
+        self._shazam: object | None = None
 
     @property
     def is_available(self) -> bool:
@@ -45,7 +46,7 @@ class AudioRecognizer:
             return False
 
     async def _extract_sample_wav(self, src_path: Path, dst_path: Path) -> Path:
-        """Extract first 12 seconds as mono 44.1kHz WAV (works for OGG, MP4 video notes, etc.)."""
+        """Extract first 8 seconds as mono 44.1kHz WAV for fast, accurate fingerprinting."""
         ffmpeg_bin = get_ffmpeg_bin()
         proc = await asyncio.create_subprocess_exec(
             ffmpeg_bin,
@@ -56,7 +57,7 @@ class AudioRecognizer:
             "-i",
             str(src_path),
             "-t",
-            "12",
+            "8",
             "-vn",
             "-ac",
             "1",
@@ -87,9 +88,10 @@ class AudioRecognizer:
             async with self._semaphore:
                 sample_wav = temp_dir / "sample.wav"
                 await self._extract_sample_wav(input_path, sample_wav)
-                shazam = Shazam()
+                if self._shazam is None:
+                    self._shazam = Shazam()
                 result = await asyncio.wait_for(
-                    shazam.recognize(str(sample_wav)), timeout=18.0
+                    self._shazam.recognize(str(sample_wav)), timeout=15.0  # type: ignore[attr-defined]
                 )
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("Shazam recognition failed: %s", exc)

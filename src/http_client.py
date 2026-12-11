@@ -24,7 +24,8 @@ class HttpClient:
     def get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
             connector = aiohttp.TCPConnector(
-                limit=40,
+                limit=60,
+                limit_per_host=20,
                 ttl_dns_cache=600,
                 keepalive_timeout=60,
             )

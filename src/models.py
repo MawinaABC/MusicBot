@@ -7,17 +7,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+TARGET_QUALITY: int = 320
 ALLOWED_QUALITIES: tuple[int, ...] = (128, 192, 320)
-
-QUALITY_LABELS: dict[int, str] = {
-    128: "⚡ 128 kbps",
-    192: "🎵 192 kbps",
-    320: "🔥 320 kbps",
-}
-
-PROVIDER_LABELS: dict[str, str] = {
-    "soundcloud": "SoundCloud",
-}
 
 SEARCH_FILTERS: tuple[tuple[str, str], ...] = (
     ("originals", "🎵 Оригиналы"),
@@ -42,12 +33,12 @@ CHART_GENRE_MAP: dict[str, tuple[str, str]] = {
 
 FX_PRESETS: dict[str, tuple[str, str]] = {
     "slowed": ("🌙 Slowed + Reverb", "Slowed + Reverb"),
-    "nightcore": ("⚡ Nightcore / Sped Up", "Nightcore"),
-    "bass": ("🔊 Bass Boost", "Bass Boost"),
-    "8d": ("🎧 8D Audio", "8D Audio"),
-    "voice": ("🎤 В голосовое (OGG)", "Voice"),
-    "trim30": ("✂️ Рингтон 0:00–0:30", "Ringtone 0:00-0:30"),
-    "trimmid": ("✂️ Рингтон (середина 30с)", "Ringtone Mid 30s"),
+    "nightcore": ("⚡ Ускорить", "Sped Up"),
+    "bass": ("🔊 Усилить бас", "Bass Boost"),
+    "8d": ("🎧 8D звук", "8D звук"),
+    "voice": ("🎤 В голосовое", "Голосовое"),
+    "trim30": ("✂️ Рингтон 0:00–0:30", "Рингтон 0:00–0:30"),
+    "trimmid": ("✂️ Рингтон (середина)", "Рингтон (середина)"),
 }
 
 _FP_NOISE_RE = re.compile(
@@ -147,6 +138,8 @@ class Track:
     play_count: int = 0
     like_count: int = 0
     stream_url: str | None = None
+    hls_url: str | None = None
+    stream_codec: str | None = None
     is_drm: bool = False
 
     @property
@@ -162,7 +155,7 @@ class DownloadResult:
     audio_bytes: bytes | None = None
     filename: str = "track.mp3"
     thumbnail_bytes: bytes | None = None
-    quality: int = 192
+    quality: int = TARGET_QUALITY
     file_size: int = 0
     duration: int = 0
     temp_dir: Path | None = None
@@ -174,9 +167,9 @@ class DownloadResult:
 @dataclass(frozen=True, slots=True)
 class UserSettings:
     user_id: int
-    quality: int = 192
+    quality: int = TARGET_QUALITY
     auto_clean: bool = True
-    quick_download: bool = False
+    quick_download: bool = True
     show_track_actions: bool = True
 
 
@@ -218,3 +211,22 @@ class UserStats:
     playlists_count: int = 0
     top_artists: tuple[tuple[str, int], ...] = field(default_factory=tuple)
     total_cached_tracks: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class AdminStats:
+    total_users: int = 0
+    new_users_24h: int = 0
+    new_users_7d: int = 0
+    active_users_24h: int = 0
+    active_users_7d: int = 0
+    active_users_30d: int = 0
+    total_downloads: int = 0
+    downloads_24h: int = 0
+    cached_tracks: int = 0
+    favorites_count: int = 0
+    playlists_count: int = 0
+    db_backend: str = "Локальный SQLite"
+    cloud_connected: bool = False
+    cloud_latency_ms: int | None = None
+    pending_sync_jobs: int = 0

@@ -27,7 +27,7 @@ def _make_settings(db_path: Path) -> Settings:
         webhook_path="/webhook/test",
         host="127.0.0.1",
         port=10000,
-        default_quality=192,
+        default_quality=320,
         max_duration_sec=900,
         max_file_size_mb=48,
         search_limit=24,
@@ -73,7 +73,7 @@ async def test_cb_download_track_sends_audio_caches_and_cleans_up(
             file_path=m4a_file,
             filename="Кино - Кукушка.m4a",
             thumbnail_bytes=b"\xff\xd8\xff\xd9",
-            quality=192,
+            quality=320,
             file_size=m4a_file.stat().st_size,
             duration=210,
             temp_dir=dl_dir,
@@ -85,7 +85,7 @@ async def test_cb_download_track_sends_audio_caches_and_cleans_up(
     status_msg = SimpleNamespace(
         message_id=11, delete=AsyncMock(), edit_text=AsyncMock()
     )
-    sent_audio_msg = SimpleNamespace(audio=SimpleNamespace(file_id="cached_fid_192"))
+    sent_audio_msg = SimpleNamespace(audio=SimpleNamespace(file_id="cached_fid_320"))
     message = SimpleNamespace(
         message_id=10,
         chat=SimpleNamespace(id=777),
@@ -113,12 +113,14 @@ async def test_cb_download_track_sends_audio_caches_and_cleans_up(
             chat_id=777, action=ChatAction.UPLOAD_VOICE
         )
         message.answer_audio.assert_awaited_once()
+        # Clean audio player: no bitrate/quality caption
+        assert message.answer_audio.await_args.kwargs.get("caption") is None
         deleted_ids = {
             call.kwargs["message_id"]
             for call in bot.delete_message.await_args_list
         }
         assert deleted_ids == {9, 10, 11}
-        assert await storage.get_cached_audio(track.key, 192) == "cached_fid_192"
+        assert await storage.get_cached_audio(track.key, 320) == "cached_fid_320"
         assert not dl_dir.exists()
     finally:
         await storage.close()
@@ -210,7 +212,7 @@ async def test_cb_download_track_cache_hit_runs_auto_clean(tmp_path: Path) -> No
         url="https://soundcloud.com/artist/cached",
     )
     await storage.save_tracks([track])
-    await storage.save_cached_audio(track.key, 192, "fid_cached", 2_000_000, track=track)
+    await storage.save_cached_audio(track.key, 320, "fid_cached", 2_000_000, track=track)
     await storage.track_cleanup_messages(779, [30])
 
     downloader = MagicMock()
@@ -342,7 +344,9 @@ async def test_cb_download_track_shows_drm_message(tmp_path: Path) -> None:
         )
         status_msg.edit_text.assert_awaited_once()
         msg_text = status_msg.edit_text.await_args.args[0]
-        assert "DRM" in msg_text
+        assert "правообладателем" in msg_text
+        assert "DRM" not in msg_text
+        assert "SoundCloud" not in msg_text
         message.answer_audio.assert_not_awaited()
     finally:
         await storage.close()

@@ -1,4 +1,4 @@
-"""Entrypoint for MusicBot 2.0 (Telegram Music Platform)."""
+"""Entrypoint for the Telegram Music Bot."""
 
 from __future__ import annotations
 
@@ -10,16 +10,23 @@ from typing import Any
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, BotCommandScopeChat
 
 from src.audio_fx import AudioFxProcessor
+from src.cloud_db import create_cloud_db
 from src.config import load_settings
 from src.downloader import Downloader
-from src.handlers import discovery, fx, inline, library, search, start
+from src.ffmpeg_utils import ensure_ffmpeg
+from src.handlers import admin, discovery, fx, inline, library, search, start
 from src.http_client import HttpClient
 from src.keep_alive import KeepAliveTask
 from src.lyrics import LyricsService
-from src.middlewares import ErrorGuardMiddleware, PendingInputStore, RateLimitMiddleware
+from src.middlewares import (
+    ErrorGuardMiddleware,
+    PendingInputStore,
+    RateLimitMiddleware,
+    UserTrackingMiddleware,
+)
 from src.music_service import MusicService
 from src.recognizer import AudioRecognizer
 from src.storage import Storage
@@ -29,18 +36,20 @@ LOGGER = logging.getLogger(__name__)
 
 BOT_COMMANDS: list[BotCommand] = [
     BotCommand(command="start", description="🎧 Главное меню"),
-    BotCommand(command="search", description="🔎 Поиск музыки"),
+    BotCommand(command="charts", description="🔥 Чарты и тренды"),
+    BotCommand(command="wave", description="🌊 Моя Волна"),
     BotCommand(command="fav", description="❤️ Избранное"),
     BotCommand(command="playlists", description="📂 Мои плейлисты"),
-    BotCommand(command="charts", description="🔥 Чарты и тренды"),
-    BotCommand(command="wave", description="🌊 Моя Волна (рекомендации)"),
-    BotCommand(command="lyrics", description="📝 Поиск песни по тексту"),
-    BotCommand(command="history", description="🕘 История треков и запросов"),
-    BotCommand(command="settings", description="⚙️ Настройки (качество, 1-клик, чистый чат)"),
-    BotCommand(command="clean", description="🧹 Переключить «Чистый чат»"),
-    BotCommand(command="stats", description="📊 Личная статистика"),
-    BotCommand(command="export", description="💾 Бэкап избранного и плейлистов"),
-    BotCommand(command="help", description="📖 Справка"),
+    BotCommand(command="lyrics", description="📝 Найти песню по словам"),
+    BotCommand(command="history", description="🕘 Недавние треки"),
+    BotCommand(command="stats", description="📊 Моя статистика"),
+    BotCommand(command="settings", description="⚙️ Настройки"),
+    BotCommand(command="help", description="❓ Помощь"),
+]
+
+ADMIN_COMMANDS: list[BotCommand] = [
+    *BOT_COMMANDS,
+    BotCommand(command="admin", description="👑 Статистика бота"),
 ]
 
 
@@ -69,14 +78,33 @@ async def _maintenance_loop(storage: Storage, stop_event: asyncio.Event) -> None
             LOGGER.warning("SQLite maintenance failed: %s", exc)
 
 
+async def _warmup_runtime(music_service: MusicService) -> None:
+    """Pre-warm API client_id and FFmpeg discovery in the background on startup."""
+    try:
+        await asyncio.gather(
+            music_service.sc_api.get_client_id(),
+            asyncio.to_thread(ensure_ffmpeg),
+            return_exceptions=True,
+        )
+        LOGGER.info("Background runtime warmup complete")
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.debug("Runtime warmup skipped: %s", exc)
+
+
 async def main() -> None:
     setup_logging()
     settings = load_settings(require_token=True)
 
-    storage = Storage(settings.db_path)
+    http_client = HttpClient()
+    bot = Bot(
+        token=settings.bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+
+    cloud_db = create_cloud_db(settings, http_client, bot=bot)
+    storage = Storage(settings.db_path, cloud_db=cloud_db)
     await storage.init()
 
-    http_client = HttpClient()
     music_service = MusicService(
         storage=storage,
         proxy_url=settings.proxy_url,
@@ -99,10 +127,6 @@ async def main() -> None:
         interval_sec=settings.keep_alive_interval_sec,
     )
 
-    bot = Bot(
-        token=settings.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
     try:
         me = await bot.get_me()
         bot_username = me.username or ""
@@ -113,6 +137,15 @@ async def main() -> None:
         await bot.set_my_commands(BOT_COMMANDS)
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning("Failed to set Telegram bot commands menu: %s", exc)
+
+    # Expose /admin command exclusively in admin chats
+    for admin_id in settings.admin_ids:
+        try:
+            await bot.set_my_commands(
+                ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=admin_id)
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("Admin command scope skipped for %s: %s", admin_id, exc)
 
     dp = Dispatcher()
     dp.workflow_data.update(
@@ -129,16 +162,21 @@ async def main() -> None:
         }
     )
 
-    # Register protective middlewares (ErrorGuard outer, RateLimit inner)
+    # Register middlewares: UserTracking (outermost, 0ms) -> ErrorGuard -> RateLimit
+    track_mw = UserTrackingMiddleware(storage=storage)
     error_mw = ErrorGuardMiddleware()
     rate_mw = RateLimitMiddleware()
+    dp.message.middleware(track_mw)
     dp.message.middleware(error_mw)
     dp.message.middleware(rate_mw)
+    dp.callback_query.middleware(track_mw)
     dp.callback_query.middleware(error_mw)
     dp.callback_query.middleware(rate_mw)
+    dp.inline_query.middleware(track_mw)
     dp.inline_query.middleware(error_mw)
 
     # Register specific routers BEFORE catch-all text search router
+    dp.include_router(admin.router)
     dp.include_router(start.router)
     dp.include_router(library.router)
     dp.include_router(discovery.router)
@@ -159,6 +197,9 @@ async def main() -> None:
     maint_stop = asyncio.Event()
     maint_task = asyncio.create_task(
         _maintenance_loop(storage, maint_stop), name="sqlite_maintenance"
+    )
+    warmup_task = asyncio.create_task(
+        _warmup_runtime(music_service), name="runtime_warmup"
     )
 
     try:
@@ -181,13 +222,16 @@ async def main() -> None:
     finally:
         maint_stop.set()
         maint_task.cancel()
-        try:
-            await maint_task
-        except asyncio.CancelledError:
-            pass
+        warmup_task.cancel()
+        for task in (maint_task, warmup_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
         settings.cleanup_temp_files()
-        await http_client.close()
+        # Close storage (and flush cloud DB sync queue) BEFORE closing shared http_client!
         await storage.close()
+        await http_client.close()
         await bot.session.close()
 
 

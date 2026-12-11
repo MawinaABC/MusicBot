@@ -34,7 +34,7 @@ def _make_settings(tmp_path: Path) -> Settings:
         webhook_path="/webhook/test",
         host="127.0.0.1",
         port=10000,
-        default_quality=192,
+        default_quality=320,
         max_duration_sec=900,
         max_file_size_mb=48,
         search_limit=24,
@@ -110,7 +110,7 @@ async def test_downloader_preserves_native_m4a_without_transcode(
             pass
 
         def download(self, _urls: list[str]) -> None:
-            assert self.opts["concurrent_fragment_downloads"] == 8
+            assert self.opts["concurrent_fragment_downloads"] == 12
             out = Path(self.opts["outtmpl"].replace(".%(ext)s", ".m4a"))
             out.write_bytes(b"ftypM4A " + b"\x00" * 4096)
 

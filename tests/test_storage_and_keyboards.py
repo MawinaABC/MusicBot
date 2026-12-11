@@ -8,9 +8,10 @@ from pathlib import Path
 import pytest
 
 from src.keyboards import (
+    build_audio_action_keyboard,
     build_quality_settings_keyboard,
     build_search_keyboard,
-    build_track_quality_keyboard,
+    build_settings_keyboard,
 )
 from src.models import (
     Track,
@@ -127,20 +128,19 @@ def test_keyboards_callback_data_under_64_bytes() -> None:
         page=1,
         page_size=6,
         provider="soundcloud",
-        default_quality=192,
+        default_quality=320,
     )
-    quality_kb = build_track_quality_keyboard(
+    audio_kb = build_audio_action_keyboard(
         track_key=tracks[0].key,
-        default_quality=192,
-        cached_qualities={128, 320},
-        sid="a1b2c3d4",
-        page=1,
+        is_fav=False,
+        has_artist=True,
     )
-    settings_kb = build_quality_settings_keyboard(
+    settings_kb = build_settings_keyboard(sid="a1b2c3d4", page=1)
+    compat_kb = build_quality_settings_keyboard(
         current_quality=320, sid="a1b2c3d4", page=1
     )
 
-    for kb in (search_kb, quality_kb, settings_kb):
+    for kb in (search_kb, audio_kb, settings_kb, compat_kb):
         for row in kb.inline_keyboard:
             for btn in row:
                 if btn.callback_data is not None:

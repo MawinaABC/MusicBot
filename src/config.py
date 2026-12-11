@@ -11,7 +11,22 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from src.models import ALLOWED_QUALITIES
+from src.models import TARGET_QUALITY
+
+DEFAULT_ADMIN_ID: int = 1369376658
+
+
+def _parse_admin_ids(value: str | None) -> frozenset[int]:
+    if value is None or not value.strip():
+        return frozenset({DEFAULT_ADMIN_ID})
+    parsed: set[int] = set()
+    for token in value.replace(";", ",").replace(" ", ",").split(","):
+        tok = token.strip()
+        if tok.isdigit():
+            parsed.add(int(tok))
+    if not parsed:
+        parsed.add(DEFAULT_ADMIN_ID)
+    return frozenset(parsed)
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:
@@ -77,6 +92,10 @@ class Settings:
     download_timeout_sec: int = 90
     enable_shazam: bool = True
     cookies_is_temp: bool = False
+    admin_ids: frozenset[int] = frozenset({DEFAULT_ADMIN_ID})
+    turso_database_url: str | None = None
+    turso_auth_token: str | None = None
+    database_url: str | None = None
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -132,9 +151,8 @@ def load_settings(require_token: bool = True) -> Settings:
         + hashlib.sha256(f"path:{token_seed}".encode("utf-8")).hexdigest()[:16]
     )
 
-    default_quality = _parse_int(os.getenv("DEFAULT_QUALITY"), 192)
-    if default_quality not in ALLOWED_QUALITIES:
-        default_quality = 192
+    # Always deliver maximum available quality (up to 320 kbps)
+    default_quality = TARGET_QUALITY
 
     cookies_file = os.getenv("COOKIES_FILE", "").strip() or None
     cookies_is_temp = False
@@ -188,4 +206,8 @@ def load_settings(require_token: bool = True) -> Settings:
         ),
         enable_shazam=_parse_bool(os.getenv("ENABLE_SHAZAM"), default=True),
         cookies_is_temp=cookies_is_temp,
+        admin_ids=_parse_admin_ids(os.getenv("ADMIN_IDS")),
+        turso_database_url=os.getenv("TURSO_DATABASE_URL", "").strip() or None,
+        turso_auth_token=os.getenv("TURSO_AUTH_TOKEN", "").strip() or None,
+        database_url=os.getenv("DATABASE_URL", "").strip() or None,
     )

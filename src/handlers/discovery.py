@@ -18,7 +18,7 @@ from src.keyboards import (
     build_search_keyboard,
 )
 from src.lyrics import LyricsService
-from src.models import CHART_GENRE_MAP
+from src.models import CHART_GENRE_MAP, TARGET_QUALITY
 from src.music_service import MusicService
 from src.storage import Storage
 
@@ -65,13 +65,11 @@ async def _render_charts(
     tracks = await music_service.get_charts(
         kind=kind, genre_slug=genre_slug, limit=settings.search_limit
     )
-    default_q = await storage.get_user_quality(user_id, settings.default_quality)
-    cached_map = await storage.get_any_cached_audio_batch(tracks, default_q)
 
     kind_title = {
-        "top": "🔥 Топ SoundCloud",
-        "trending": "🚀 Тренды SoundCloud",
-        "bot": "🏆 Топ скачиваний в боте",
+        "top": "🔥 Популярное сейчас",
+        "trending": "🚀 В тренде",
+        "bot": "🏆 Выбор слушателей",
     }.get(kind, "🔥 Чарты")
     genre_label = CHART_GENRE_MAP.get(genre_slug, ("🌍 Все", ""))[0]
     subtitle = f" · {genre_label}" if kind != "bot" else ""
@@ -81,7 +79,7 @@ async def _render_charts(
     else:
         text = (
             f"<b>{kind_title}{subtitle}</b>\n"
-            f"Треков: <b>{len(tracks)}</b> · Нажмите на трек для мгновенной загрузки:"
+            f"Треков: <b>{len(tracks)}</b> · Нажмите на трек, чтобы скачать:"
         )
 
     kb = build_charts_keyboard(
@@ -90,7 +88,6 @@ async def _render_charts(
         genre_slug=genre_slug,
         page=page,
         page_size=settings.page_size,
-        cached_keys=set(cached_map.keys()),
     )
     if edit:
         try:
@@ -202,7 +199,7 @@ async def _open_track_collection_session(
             return target
         return await target.answer(msg)
 
-    user_cfg = await storage.get_user_settings(user_id, settings.default_quality)
+    user_cfg = await storage.get_user_settings(user_id, TARGET_QUALITY)
     sid = await storage.create_search_session(
         user_id=user_id,
         query=title,
@@ -211,7 +208,6 @@ async def _open_track_collection_session(
         allow_batch=True,
         source_label=title,
     )
-    cached_map = await storage.get_any_cached_audio_batch(tracks, user_cfg.quality)
     text = _format_search_header(
         title,
         "soundcloud",
@@ -219,20 +215,15 @@ async def _open_track_collection_session(
         page=0,
         page_size=settings.page_size,
         source_label=title,
-        quick_download=user_cfg.quick_download,
     )
     kb = build_search_keyboard(
         sid=sid,
         tracks=tracks,
         page=0,
         page_size=settings.page_size,
-        provider="soundcloud",
-        default_quality=user_cfg.quality,
         auto_clean=user_cfg.auto_clean,
-        cached_keys=set(cached_map.keys()),
         show_filters=False,
         allow_batch=True,
-        quick_download=user_cfg.quick_download,
     )
     if edit:
         try:
@@ -449,7 +440,7 @@ async def cb_show_lyrics(
     lyr = await lyrics_service.get_lyrics(track.artist, track.title, track.duration)
     if not lyr:
         await callback.message.answer(
-            f"😔 Текст для <b>{html.escape(track.display_name)}</b> не найден в базе LRCLIB.",
+            f"😔 Текст для <b>{html.escape(track.display_name)}</b> пока не найден.",
             reply_markup=build_lyrics_keyboard(track_key, 0, 1),
         )
         return
@@ -514,19 +505,18 @@ async def cmd_search_by_lyrics(
     if not tracks:
         await status.edit_text(
             f"🎯 Найдена песня: <b>{html.escape(best_artist)} — {html.escape(best_title)}</b>,\n"
-            "но на SoundCloud её пока нет."
+            "но сам трек пока недоступен для скачивания."
         )
         return
 
-    user_cfg = await storage.get_user_settings(user_id, settings.default_quality)
+    user_cfg = await storage.get_user_settings(user_id, TARGET_QUALITY)
     sid = await storage.create_search_session(
         user_id=user_id,
         query=found_query,
         provider=provider,
         track_keys=[t.key for t in tracks],
-        source_label=f"📝 По тексту: {best_artist} — {best_title}",
+        source_label=f"📝 По словам: {best_artist} — {best_title}",
     )
-    cached_map = await storage.get_any_cached_audio_batch(tracks, user_cfg.quality)
     await status.edit_text(
         _format_search_header(
             found_query,
@@ -534,18 +524,13 @@ async def cmd_search_by_lyrics(
             len(tracks),
             page=0,
             page_size=settings.page_size,
-            source_label=f"📝 По тексту: {best_artist} — {best_title}",
-            quick_download=user_cfg.quick_download,
+            source_label=f"📝 По словам: {best_artist} — {best_title}",
         ),
         reply_markup=build_search_keyboard(
             sid=sid,
             tracks=tracks,
             page=0,
             page_size=settings.page_size,
-            provider=provider,
-            default_quality=user_cfg.quality,
             auto_clean=user_cfg.auto_clean,
-            cached_keys=set(cached_map.keys()),
-            quick_download=user_cfg.quick_download,
         ),
     )

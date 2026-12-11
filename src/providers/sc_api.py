@@ -38,19 +38,21 @@ def upgrade_artwork_url(url: str | None, size: str = "t300x300") -> str | None:
     return url
 
 
-def classify_transcodings(raw_track: dict[str, Any]) -> tuple[bool, str | None, bool]:
-    """Analyze SoundCloud API v2 track playability BEFORE downloading.
+def select_best_transcodings(
+    raw_track: dict[str, Any],
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Analyze SoundCloud API v2 transcodings and pick the highest-quality playable streams.
 
     Returns:
-        (is_drm_or_snipped, progressive_mp3_locator_url, has_full_hls)
+        (is_drm_or_snipped, best_progressive_url, best_hls_url, best_codec_tag)
     """
     policy = str(raw_track.get("policy") or "").upper()
     if policy == "BLOCK":
-        return True, None, False
+        return True, None, None, None
 
     transcodings = (raw_track.get("media") or {}).get("transcodings") or []
-    progressive_url: str | None = None
-    has_full_hls = False
+    best_prog: tuple[int, str, str] | None = None
+    best_hls: tuple[int, str, str] | None = None
 
     for tr in transcodings:
         if not isinstance(tr, dict):
@@ -60,6 +62,7 @@ def classify_transcodings(raw_track: dict[str, Any]) -> tuple[bool, str | None, 
             continue
         fmt = tr.get("format") or {}
         protocol = str(fmt.get("protocol") or "").lower()
+        mime = str(fmt.get("mime_type") or "").lower()
         preset = str(tr.get("preset") or "").lower()
         snipped = bool(tr.get("snipped")) or "/preview/" in url
 
@@ -69,26 +72,77 @@ def classify_transcodings(raw_track: dict[str, Any]) -> tuple[bool, str | None, 
         if snipped:
             continue
 
+        is_aac = "aac" in preset or "mp4" in mime or "aac" in mime
+        is_mp3 = "mp3" in preset or "mpeg" in mime
+        is_opus = "opus" in preset or "ogg" in mime
+
         if protocol == "progressive":
-            # Prefer MP3 progressive stream (instant single-request HTTP download)
-            if progressive_url is None or "mp3" in preset:
-                progressive_url = url
+            if "320" in preset:
+                rank, tag = 95, "mp3_320"
+            elif is_aac and "256" in preset:
+                rank, tag = 100, "aac_256"
+            elif is_aac and "160" in preset:
+                rank, tag = 85, "aac_160"
+            elif is_mp3:
+                rank, tag = 70, "mp3_prog"
+            elif is_aac:
+                rank, tag = 62, "aac_prog"
+            else:
+                rank, tag = 50, "prog"
+            if best_prog is None or rank > best_prog[0]:
+                best_prog = (rank, url, tag)
         elif protocol in ("hls", "encrypted-hls") or "/hls" in url:
-            has_full_hls = True
+            if is_aac and "256" in preset:
+                rank, tag = 100, "aac_256"
+            elif is_mp3 and "320" in preset:
+                rank, tag = 95, "mp3_320"
+            elif is_aac and "160" in preset:
+                rank, tag = 85, "aac_160"
+            elif is_mp3:
+                rank, tag = 65, "mp3_hls"
+            elif is_aac:
+                rank, tag = 60, "aac_hls"
+            elif is_opus:
+                rank, tag = 30, "opus_hls"
+            else:
+                rank, tag = 40, "hls"
+            if best_hls is None or rank > best_hls[0]:
+                best_hls = (rank, url, tag)
 
-    if policy == "SNIP" and not progressive_url and not has_full_hls:
-        return True, None, False
+    prog_url = best_prog[1] if best_prog else None
+    hls_url = best_hls[1] if best_hls else None
 
-    if transcodings and not progressive_url and not has_full_hls:
-        return True, None, False
+    if policy == "SNIP" and not prog_url and not hls_url:
+        return True, None, None, None
 
-    # Also detect 30s Go+ snippet when full_duration is much larger than playable duration
+    if transcodings and not prog_url and not hls_url:
+        return True, None, None, None
+
     dur_ms = int(raw_track.get("duration") or 0)
     full_ms = int(raw_track.get("full_duration") or 0)
-    if full_ms > 45_000 and 0 < dur_ms <= 31_000 and not progressive_url and not has_full_hls:
-        return True, None, False
+    if full_ms > 45_000 and 0 < dur_ms <= 31_000 and not prog_url and not hls_url:
+        return True, None, None, None
 
-    return False, progressive_url, has_full_hls
+    # Determine overall best codec tag comparing progressive vs HLS quality rank
+    best_codec: str | None = None
+    if best_hls and best_prog:
+        best_codec = best_hls[2] if best_hls[0] > best_prog[0] else best_prog[2]
+    elif best_hls:
+        best_codec = best_hls[2]
+    elif best_prog:
+        best_codec = best_prog[2]
+
+    return False, prog_url, hls_url, best_codec
+
+
+def classify_transcodings(raw_track: dict[str, Any]) -> tuple[bool, str | None, bool]:
+    """Analyze SoundCloud API v2 track playability BEFORE downloading.
+
+    Returns:
+        (is_drm_or_snipped, progressive_mp3_locator_url, has_full_hls)
+    """
+    is_drm, prog_url, hls_url, _codec = select_best_transcodings(raw_track)
+    return is_drm, prog_url, bool(hls_url)
 
 
 def normalize_api_track(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -116,7 +170,7 @@ def normalize_api_track(raw: dict[str, Any]) -> dict[str, Any] | None:
     artwork = raw.get("artwork_url") or user.get("avatar_url")
     thumb = upgrade_artwork_url(str(artwork), "t300x300") if artwork else None
 
-    is_drm, progressive_url, _has_hls = classify_transcodings(raw)
+    is_drm, progressive_url, hls_url, stream_codec = select_best_transcodings(raw)
 
     return {
         "id": raw_id,
@@ -132,6 +186,8 @@ def normalize_api_track(raw: dict[str, Any]) -> dict[str, Any] | None:
         "genre": str(raw.get("genre") or "").strip() or None,
         "album": str(pub.get("album_title") or "").strip() or None,
         "stream_url": progressive_url,
+        "hls_url": hls_url,
+        "stream_codec": stream_codec,
         "is_drm": is_drm,
     }
 
@@ -188,15 +244,23 @@ class SoundCloudApiClient:
             except Exception:  # noqa: BLE001
                 return None
 
-        # SoundCloud's app bundle with client_id is almost always among the last few scripts
+        # SoundCloud's app bundle with client_id is almost always among the last few scripts;
+        # race batches of 6 and cancel remaining requests as soon as one finds a valid client_id.
         rev_scripts = list(reversed(scripts))
-        for i in range(0, min(len(rev_scripts), 12), 3):
-            batch = rev_scripts[i : i + 3]
-            results = await asyncio.gather(*(_probe_script(u) for u in batch))
-            for found in results:
-                if found:
-                    LOGGER.info("Discovered fresh SoundCloud API v2 client_id")
-                    return found
+        for i in range(0, min(len(rev_scripts), 12), 6):
+            batch = rev_scripts[i : i + 6]
+            tasks = [asyncio.create_task(_probe_script(u)) for u in batch]
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    found = await fut
+                    if found:
+                        LOGGER.info("Discovered fresh SoundCloud API v2 client_id")
+                        return found
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
 
         raise SoundCloudApiError("Unable to extract SoundCloud client_id from JS assets")
 
@@ -476,7 +540,7 @@ class SoundCloudApiClient:
             return "track", ([norm] if norm else []), str(data.get("title") or "Трек")
 
         if kind == "playlist":
-            title = str(data.get("title") or "Плейлист SoundCloud").strip()
+            title = str(data.get("title") or "Плейлист").strip()
             raw_tracks = data.get("tracks") or []
             full_entries: list[dict[str, Any]] = []
             stub_ids: list[int] = []

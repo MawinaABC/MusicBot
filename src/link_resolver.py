@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -126,10 +127,12 @@ class LinkResolver:
         return ""
 
     async def _resolve_spotify(self, url: str) -> ResolvedLink | None:
-        # 1. Try Spotify's public oEmbed API + page OG description (contains artist!)
+        # Fetch Spotify oEmbed + page OG metadata concurrently (2x faster)
         oembed_url = f"https://open.spotify.com/oembed?url={quote(url, safe='')}"
-        oembed = await self._fetch_json(oembed_url)
-        page_html = await self._fetch_html(url)
+        oembed, page_html = await asyncio.gather(
+            self._fetch_json(oembed_url),
+            self._fetch_html(url),
+        )
         og_title, og_desc = _extract_meta_title_desc(page_html)
 
         title = str((oembed or {}).get("title") or og_title or "").strip()
@@ -152,7 +155,7 @@ class LinkResolver:
         return ResolvedLink(
             platform="spotify",
             kind="query",
-            label=f"Spotify: {query}",
+            label=query,
             search_query=query,
         )
 
@@ -173,7 +176,7 @@ class LinkResolver:
         return ResolvedLink(
             platform="youtube",
             kind="query",
-            label=f"YouTube: {query}",
+            label=query,
             search_query=query,
         )
 
@@ -191,7 +194,7 @@ class LinkResolver:
         return ResolvedLink(
             platform="apple",
             kind="query",
-            label=f"Apple Music: {query}",
+            label=query,
             search_query=query,
         )
 
@@ -209,7 +212,7 @@ class LinkResolver:
         return ResolvedLink(
             platform="yandex",
             kind="query",
-            label=f"Яндекс Музыка: {query}",
+            label=query,
             search_query=query,
         )
 
@@ -225,7 +228,7 @@ class LinkResolver:
                     return ResolvedLink(
                         platform="soundcloud",
                         kind=kind,
-                        label=label or "SoundCloud",
+                        label=label or "Музыка по ссылке",
                         sc_entries=tuple(entries),
                     )
             except Exception as exc:  # noqa: BLE001

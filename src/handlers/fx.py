@@ -51,12 +51,11 @@ async def cb_open_fx_studio(callback: CallbackQuery, storage: Storage) -> None:
         await callback.answer("Трек не найден.", show_alert=True)
         return
 
-    cached_fx = await storage.get_cached_fx_names(track_key)
     sent = await callback.message.answer(
-        f"🎚 <b>Audio FX Студия</b>\n"
-        f"🎵 {html.escape(track.display_name)} [{format_duration(track.duration)}]\n\n"
-        "Выберите эффект (✓ = уже готово в кэше):",
-        reply_markup=build_fx_studio_keyboard(track_key, cached_fx=cached_fx),
+        f"🎚 <b>Эффекты для трека</b>\n"
+        f"🎵 {html.escape(track.display_name)} · {format_duration(track.duration)}\n\n"
+        "Выберите эффект:",
+        reply_markup=build_fx_studio_keyboard(track_key),
     )
     await storage.track_cleanup_messages(
         callback.message.chat.id, [sent.message_id], user_id=callback.from_user.id
@@ -84,7 +83,7 @@ async def _deliver_fx(
     )
     is_voice = fx_preset == "voice"
     fx_label = (
-        f"Clip {trim_range[0] // 60}:{trim_range[0] % 60:02d}–{trim_range[1] // 60}:{trim_range[1] % 60:02d}"
+        f"Фрагмент {trim_range[0] // 60}:{trim_range[0] % 60:02d}–{trim_range[1] // 60}:{trim_range[1] % 60:02d}"
         if fx_preset == "trim" and trim_range
         else FX_PRESETS.get(fx_preset, (fx_preset, fx_preset))[1]
     )
@@ -103,7 +102,7 @@ async def _deliver_fx(
                     audio=cached_fid,
                     title=f"{track.title} ({fx_label})",
                     performer=track.artist,
-                    caption=f"🎚 {html.escape(track.display_name)} · <b>{html.escape(fx_label)}</b>",
+                    caption=f"🎚 <b>{html.escape(fx_label)}</b>",
                 )
             if await storage.get_user_auto_clean(user_id):
                 await cleanup_chat_messages(bot, storage, message.chat.id, user_id=user_id)
@@ -159,7 +158,7 @@ async def _deliver_fx(
                 performer=res.artist,
                 duration=res.duration or None,
                 thumbnail=thumb,
-                caption=f"🎚 {html.escape(track.display_name)} · <b>{html.escape(res.fx_label)}</b>",
+                caption=f"🎚 <b>{html.escape(res.fx_label)}</b>",
             )
             file_id = sent.audio.file_id if sent.audio else None
 
@@ -176,12 +175,13 @@ async def _deliver_fx(
             except TelegramBadRequest:
                 pass
     except TrackDrmProtectedError:
-        await status_msg.edit_text("🔒 Не удалось обработать: трек защищён SoundCloud Go+ (DRM).")
+        await status_msg.edit_text("🔒 Этот трек ограничен правообладателем и не может быть обработан.")
     except DownloadError as exc:
-        await status_msg.edit_text(f"❌ Ошибка FX-обработки: {html.escape(str(exc))}")
-    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("Audio FX download error for %s/%s: %s", track.key, fx_preset, exc)
+        await status_msg.edit_text("❌ Не удалось применить эффект. Попробуйте другой трек.")
+    except Exception:  # noqa: BLE001
         LOGGER.exception("Audio FX failed for %s/%s", track.key, fx_preset)
-        await status_msg.edit_text(f"❌ Не удалось применить эффект: {html.escape(str(exc))}")
+        await status_msg.edit_text("❌ Не удалось применить эффект. Попробуйте ещё раз чуть позже.")
     finally:
         if res is not None:
             shutil.rmtree(res.temp_dir, ignore_errors=True)
@@ -253,7 +253,7 @@ async def on_trim_range_input(
 
     track = await storage.get_track(act.payload)
     if not track:
-        await message.answer("⚠️ Трек устарел, откройте FX-меню заново.")
+        await message.answer("⚠️ Трек устарел, откройте меню эффектов заново.")
         return
 
     parsed = parse_trim_range(message.text, max_duration=track.duration)

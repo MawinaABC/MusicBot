@@ -11,8 +11,14 @@ services:
         sync: false
       - key: BOT_MODE
         value: auto
-      - key: DEFAULT_QUALITY
-        value: "192"
+      - key: ADMIN_IDS
+        value: "1369376658"
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
       - key: MAX_DURATION_SEC
         value: "900"
       - key: MAX_FILE_SIZE_MB

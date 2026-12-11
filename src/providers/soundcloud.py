@@ -212,7 +212,7 @@ def extract_clean_artist_title(
     """Extract (artist, title) from a SoundCloud entry's raw title and uploader."""
     title_s = raw_title.strip()
     uploader_s = raw_uploader.strip()
-    fallback_artist = uploader_s or "SoundCloud"
+    fallback_artist = uploader_s or "Неизвестный исполнитель"
 
     parts = _DASH_SPLIT_RE.split(title_s, maxsplit=1)
     if len(parts) != 2:
@@ -434,6 +434,8 @@ def entry_to_track(
         play_count=_safe_int(entry.get("view_count")),
         like_count=_safe_int(entry.get("like_count")),
         stream_url=str(entry.get("stream_url")).strip() if entry.get("stream_url") else None,
+        hls_url=str(entry.get("hls_url")).strip() if entry.get("hls_url") else None,
+        stream_codec=str(entry.get("stream_codec")).strip() if entry.get("stream_codec") else None,
         is_drm=bool(entry.get("is_drm")),
     )
 

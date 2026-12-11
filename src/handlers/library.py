@@ -23,6 +23,7 @@ from src.keyboards import (
     build_playlists_keyboard,
 )
 from src.middlewares import PendingInputStore
+from src.models import TARGET_QUALITY
 from src.music_service import MusicService
 from src.storage import Storage
 
@@ -55,20 +56,18 @@ async def _render_favorites(
     edit: bool = False,
 ) -> Message | None:
     tracks = await storage.get_favorites(user_id, limit=200)
-    default_q = await storage.get_user_quality(user_id, settings.default_quality)
-    cached_map = await storage.get_any_cached_audio_batch(tracks, default_q)
     if not tracks:
         text = (
-            "❤️ <b>Избранное пока пусто</b>\n\n"
-            "Нажмите <code>❤️</code> под любым скачанным треком, чтобы сохранить его сюда."
+            "❤️ <b>В избранном пока пусто</b>\n\n"
+            "Нажмите <code>❤️ В избранное</code> под любой песней, чтобы сохранить её сюда."
         )
     else:
         text = (
             f"❤️ <b>Избранное</b> · Треков: <b>{len(tracks)}</b>\n"
-            "Нажмите на трек для мгновенной отправки (⚡ = из кэша):"
+            "Нажмите на трек, чтобы послушать:"
         )
     kb = build_favorites_keyboard(
-        tracks, page=page, page_size=settings.page_size, cached_keys=set(cached_map.keys())
+        tracks, page=page, page_size=settings.page_size
     )
     if edit:
         try:
@@ -129,9 +128,12 @@ async def cb_toggle_fav_on_audio(
         return
     track_key = callback.data.split(":", 2)[2]
     added = await storage.toggle_favorite(callback.from_user.id, track_key)
+    track = await storage.get_track(track_key)
     try:
         await callback.message.edit_reply_markup(
-            reply_markup=build_audio_action_keyboard(track_key, is_fav=added)
+            reply_markup=build_audio_action_keyboard(
+                track_key, is_fav=added, has_artist=bool(track and track.artist)
+            )
         )
     except TelegramBadRequest:
         pass
@@ -191,17 +193,13 @@ async def cb_quick_deliver_track(
         await callback.answer("Трек не найден.", show_alert=True)
         return
     user_id = callback.from_user.id
-    quality = await storage.get_user_quality(user_id, settings.default_quality)
-    cached = await storage.get_cached_audio_for_track(track, quality)
-    await callback.answer(
-        "⚡ Отправляю из кэша..." if cached else f"⏳ Загружаю ({quality} kbps)..."
-    )
+    await callback.answer("⬇️ Загружаю трек...")
     await deliver_track(
         message=callback.message,
         bot=callback.bot,
         user_id=user_id,
         track=track,
-        quality=quality,
+        quality=TARGET_QUALITY,
         storage=storage,
         downloader=downloader,
         settings=settings,
@@ -228,14 +226,13 @@ async def cb_fav_random(
         await callback.answer("Избранное пусто.", show_alert=True)
         return
     chosen = random.choice(tracks)
-    quality = await storage.get_user_quality(user_id, settings.default_quality)
     await callback.answer(f"🔀 {chosen.title}")
     await deliver_track(
         message=callback.message,
         bot=callback.bot,
         user_id=user_id,
         track=chosen,
-        quality=quality,
+        quality=TARGET_QUALITY,
         storage=storage,
         downloader=downloader,
         settings=settings,
@@ -451,13 +448,11 @@ async def cb_playlist_view(
         return
     tracks = await storage.get_playlist_tracks(pl.id)
     user_id = callback.from_user.id
-    default_q = await storage.get_user_quality(user_id, settings.default_quality)
-    cached_map = await storage.get_any_cached_audio_batch(tracks, default_q)
     is_owner = pl.user_id == user_id
     body = (
         f"📂 <b>Плейлист: {html.escape(pl.name)}</b>\n"
         f"Треков: <b>{len(tracks)}</b>"
-        + ("\n<i>Плейлист пуст. Добавляйте треки кнопкой «➕ Плейлист» под любым аудио.</i>" if not tracks else "")
+        + ("\n<i>Плейлист пуст. Добавляйте треки кнопкой «➕ Плейлист» под любой песней.</i>" if not tracks else "")
     )
     try:
         await callback.message.edit_text(
@@ -468,7 +463,6 @@ async def cb_playlist_view(
                 page=page,
                 is_owner=is_owner,
                 page_size=settings.page_size,
-                cached_keys=set(cached_map.keys()),
             ),
         )
     except TelegramBadRequest:
@@ -495,8 +489,6 @@ async def cb_playlist_remove_track(
         await callback.answer()
         return
     tracks = await storage.get_playlist_tracks(pl.id)
-    default_q = await storage.get_user_quality(user_id, settings.default_quality)
-    cached_map = await storage.get_any_cached_audio_batch(tracks, default_q)
     try:
         await callback.message.edit_text(
             f"📂 <b>Плейлист: {html.escape(pl.name)}</b>\nТреков: <b>{len(tracks)}</b>",
@@ -506,7 +498,6 @@ async def cb_playlist_remove_track(
                 page=0,
                 is_owner=True,
                 page_size=settings.page_size,
-                cached_keys=set(cached_map.keys()),
             ),
         )
     except TelegramBadRequest:
@@ -644,21 +635,18 @@ async def _render_history(
 ) -> Message | None:
     tracks = await storage.get_user_history(user_id, limit=30)
     queries = await storage.get_recent_search_queries(user_id, limit=6)
-    default_q = await storage.get_user_quality(user_id, settings.default_quality)
-    cached_map = await storage.get_any_cached_audio_batch(tracks, default_q)
     if not tracks and not queries:
-        text = "🕘 <b>История пока пуста</b>\n\nНайдите и скачайте любой трек — он появится здесь."
+        text = "🕘 <b>Пока пусто</b>\n\nНайдите и послушайте любой трек — он появится здесь."
     else:
         text = (
-            f"🕘 <b>История</b> · Последние треки: <b>{len(tracks)}</b>\n"
-            "Нажмите на трек для мгновенной повторной отправки или повторите недавний поиск:"
+            f"🕘 <b>Недавние треки</b> ({len(tracks)})\n"
+            "Нажмите на песню или повторите прошлый поиск:"
         )
     kb = build_history_keyboard(
         tracks=tracks,
         recent_queries=queries,
         page=page,
         page_size=settings.page_size,
-        cached_keys=set(cached_map.keys()),
     )
     if edit:
         try:
@@ -745,14 +733,13 @@ async def cb_history_repeat_query(
 def _format_stats(stats) -> str:
     lines = [
         "📊 <b>Твоя музыкальная статистика</b>\n",
-        f"⬇️ Всего скачиваний: <b>{stats.total_downloads}</b>",
-        f"🎵 Уникальных треков: <b>{stats.unique_tracks}</b>",
+        f"⬇️ Прослушано треков: <b>{stats.total_downloads}</b>",
+        f"🎵 Уникальных песен: <b>{stats.unique_tracks}</b>",
         f"❤️ В избранном: <b>{stats.favorites_count}</b>",
         f"📂 Плейлистов: <b>{stats.playlists_count}</b>",
-        f"⚡ Треков в мгновенном кэше бота: <b>{stats.total_cached_tracks}</b>",
     ]
     if stats.top_artists:
-        lines.append("\n🏆 <b>Топ твоих исполнителей:</b>")
+        lines.append("\n🏆 <b>Любимые исполнители:</b>")
         for idx, (artist, cnt) in enumerate(stats.top_artists, start=1):
             lines.append(f"{idx}. {html.escape(artist)} — <b>{cnt}</b>")
     return "\n".join(lines)

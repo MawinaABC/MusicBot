@@ -16,7 +16,7 @@ from src.ffmpeg_utils import (
     get_ffmpeg_bin,
     tag_audio_file,
 )
-from src.models import FX_PRESETS, Track, sanitize_filename
+from src.models import FX_PRESETS, TARGET_QUALITY, Track, sanitize_filename
 
 LOGGER = logging.getLogger(__name__)
 
@@ -129,7 +129,7 @@ class AudioFxProcessor:
             fade_dur = min(1.0, clip_len / 6.0)
             fade_out_st = max(0.0, clip_len - fade_dur)
             af = f"afade=t=in:st=0:d={fade_dur:.2f},afade=t=out:st={fade_out_st:.2f}:d={fade_dur:.2f}"
-            fx_label = f"Clip {start_s // 60}:{start_s % 60:02d}–{end_s // 60}:{end_s % 60:02d}"
+            fx_label = f"Фрагмент {start_s // 60}:{start_s % 60:02d}–{end_s // 60}:{end_s % 60:02d}"
             fx_key = f"trim_{start_s}_{end_s}"
             out_path = out_dir / f"{safe_stem} ({fx_key}).mp3"
             cmd.extend(
@@ -146,14 +146,14 @@ class AudioFxProcessor:
                     "-c:a",
                     "libmp3lame",
                     "-b:a",
-                    "192k",
+                    f"{TARGET_QUALITY}k",
                     "-compression_level",
                     "9",
                     str(out_path),
                 ]
             )
         elif is_voice:
-            fx_label = "Voice OGG"
+            fx_label = "Голосовое"
             fx_key = "voice"
             out_path = out_dir / f"{safe_stem}.ogg"
             cmd.extend(
@@ -175,7 +175,7 @@ class AudioFxProcessor:
         else:
             af_expr = _FX_FILTERS.get(fx_preset)
             if not af_expr:
-                raise DownloadError(f"Неизвестный эффект: {fx_preset}")
+                raise DownloadError("Неизвестный эффект.")
             _btn, fx_label = FX_PRESETS.get(fx_preset, (fx_preset, fx_preset))
             fx_key = fx_preset
             out_path = out_dir / f"{safe_stem} ({fx_label}).mp3"
@@ -189,7 +189,7 @@ class AudioFxProcessor:
                     "-c:a",
                     "libmp3lame",
                     "-b:a",
-                    "192k",
+                    f"{TARGET_QUALITY}k",
                     "-compression_level",
                     "9",
                     str(out_path),
@@ -204,7 +204,8 @@ class AudioFxProcessor:
         _out, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
         if proc.returncode != 0 or not out_path.is_file():
             err = stderr.decode("utf-8", errors="replace").strip()
-            raise DownloadError(f"FFmpeg FX error: {err}")
+            LOGGER.warning("Audio FX processing failed (%s): %s", fx_preset, err)
+            raise DownloadError("Не удалось обработать трек.")
 
         fx_title = f"{track.title} ({fx_label})"
         if not is_voice:
@@ -241,25 +242,44 @@ class AudioFxProcessor:
         trim_range: tuple[int, int] | None = None,
         fallback_finder=None,
     ) -> FxResult:
-        """Download track source and render requested FX under Semaphore(1)."""
-        dl = await self.downloader.download(
-            track, quality=192, fallback_finder=fallback_finder
-        )
+        """Render requested FX under Semaphore(1), reusing recent RAM audio when available (0ms)."""
         out_dir = Path(tempfile.mkdtemp(prefix="musicbot_fx_"))
+        dl = None
         try:
-            assert dl.file_path is not None
+            recent = self.downloader.get_recent_audio(track.key)
+            if recent is not None:
+                raw_bytes, suffix, thumb = recent
+                src_path = out_dir / f"_src{suffix or '.mp3'}"
+                await asyncio.to_thread(src_path.write_bytes, raw_bytes)
+                thumbnail_bytes = thumb
+            else:
+                dl = await self.downloader.download(
+                    track, quality=TARGET_QUALITY, fallback_finder=fallback_finder
+                )
+                thumbnail_bytes = dl.thumbnail_bytes
+                if dl.file_path is not None:
+                    src_path = dl.file_path
+                else:
+                    assert dl.audio_bytes is not None
+                    src_path = out_dir / "_src.mp3"
+                    await asyncio.to_thread(src_path.write_bytes, dl.audio_bytes)
+
             async with self._fx_semaphore:
-                return await self.process_file(
-                    src_path=dl.file_path,
+                result = await self.process_file(
+                    src_path=src_path,
                     out_dir=out_dir,
                     track=track,
                     fx_preset=fx_preset,
-                    thumbnail_bytes=dl.thumbnail_bytes,
+                    thumbnail_bytes=thumbnail_bytes,
                     trim_range=trim_range,
                 )
+            # Remove temporary source copy if created inside out_dir
+            if recent is not None or (dl is not None and dl.file_path is None):
+                src_path.unlink(missing_ok=True)
+            return result
         except Exception:
             shutil.rmtree(out_dir, ignore_errors=True)
             raise
         finally:
-            if dl.temp_dir is not None:
+            if dl is not None and dl.temp_dir is not None:
                 shutil.rmtree(dl.temp_dir, ignore_errors=True)

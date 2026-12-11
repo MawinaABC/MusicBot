@@ -8,13 +8,76 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aiogram import BaseMiddleware
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import CallbackQuery, Message, TelegramObject
 
+if TYPE_CHECKING:
+    from src.storage import Storage
+
 LOGGER = logging.getLogger(__name__)
+
+
+class UserTrackingMiddleware(BaseMiddleware):
+    """Non-blocking RAM-debounced unique user tracker (0ms latency overhead)."""
+
+    def __init__(
+        self,
+        storage: Storage,
+        debounce_sec: float = 300.0,
+        max_entries: int = 4096,
+    ) -> None:
+        self.storage = storage
+        self.debounce_sec = max(1.0, float(debounce_sec))
+        self.max_entries = max(64, int(max_entries))
+        self._seen: OrderedDict[int, float] = OrderedDict()
+        self._bg_tasks: set[asyncio.Task[None]] = set()
+
+    async def _safe_touch(
+        self, user_id: int, username: str | None, first_name: str | None
+    ) -> None:
+        try:
+            await self.storage.touch_user(
+                user_id=user_id,
+                username=username,
+                first_name=first_name,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("User tracking failed for %s: %s", user_id, exc)
+
+    def _should_touch(self, user_id: int) -> bool:
+        now = time.monotonic()
+        last = self._seen.get(user_id)
+        if last is not None and (now - last) < self.debounce_sec:
+            self._seen.move_to_end(user_id)
+            return False
+        if len(self._seen) >= self.max_entries and user_id not in self._seen:
+            self._seen.popitem(last=False)
+        self._seen[user_id] = now
+        self._seen.move_to_end(user_id)
+        return True
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        from_user = getattr(event, "from_user", None)
+        if from_user is not None and not getattr(from_user, "is_bot", False):
+            uid = int(getattr(from_user, "id", 0) or 0)
+            if uid and self._should_touch(uid):
+                username = getattr(from_user, "username", None)
+                first_name = getattr(from_user, "first_name", None)
+                task = asyncio.create_task(
+                    self._safe_touch(uid, username, first_name),
+                    name=f"track_user_{uid}",
+                )
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+        return await handler(event, data)
 
 
 @dataclass(slots=True)
@@ -84,10 +147,10 @@ class RateLimitMiddleware(BaseMiddleware):
 
     def __init__(
         self,
-        msg_capacity: float = 3.0,
-        msg_refill_per_sec: float = 0.85,
-        cb_capacity: float = 6.0,
-        cb_refill_per_sec: float = 2.5,
+        msg_capacity: float = 4.0,
+        msg_refill_per_sec: float = 1.0,
+        cb_capacity: float = 10.0,
+        cb_refill_per_sec: float = 4.0,
         max_users: int = 2048,
     ) -> None:
         self.msg_capacity = msg_capacity

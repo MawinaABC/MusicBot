@@ -1,4 +1,4 @@
-"""Pro Inline mode (@bot query / @bot fav / @bot top) with privacy fix & direct delivery."""
+"""Clean inline mode (@bot query / @bot fav / @bot top) with privacy & 1-tap delivery."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from aiogram.types import (
 
 from src.config import Settings
 from src.downloader import Downloader
-from src.models import PROVIDER_LABELS, format_duration
+from src.models import TARGET_QUALITY, format_duration
 from src.music_service import MusicService
 from src.storage import Storage
 
@@ -42,17 +42,16 @@ async def on_inline_query(
 ) -> None:
     query = " ".join((inline_query.query or "").strip().split())
     user_id = inline_query.from_user.id
-    default_q = await storage.get_user_quality(user_id, settings.default_quality)
     if not bot_username:
         me = await inline_query.bot.get_me()
         bot_username = me.username or ""
 
     q_lower = query.lower()
 
-    # 1. Empty query -> PRIVACY-SAFE personal Favorites + personal History (never leaks other users!)
+    # 1. Empty query -> privacy-safe personal Favorites + personal History
     if len(query) < 2:
         personal = await storage.get_user_personal_inline_cached(
-            user_id, preferred_quality=default_q, limit=12
+            user_id, preferred_quality=TARGET_QUALITY, limit=12
         )
         if not personal:
             await inline_query.answer(
@@ -60,7 +59,7 @@ async def on_inline_query(
                 cache_time=10,
                 is_personal=True,
                 button=InlineQueryResultsButton(
-                    text="🎧 Открыть MusicBot 2.0",
+                    text="🎧 Открыть музыкального бота",
                     start_parameter="inline",
                 ),
             )
@@ -70,17 +69,16 @@ async def on_inline_query(
             InlineQueryResultCachedAudio(
                 id=f"c_{track.key}_{q}",
                 audio_file_id=file_id,
-                caption=f"🎧 {html.escape(track.display_name)} · <b>{q} kbps</b>",
             )
             for track, file_id, q in personal
         ]
         await inline_query.answer(results=results, cache_time=10, is_personal=True)
         return
 
-    # 2. Inline shortcut: '@bot fav' -> user's Favorites
+    # 2. Shortcut: '@bot fav' -> user's Favorites
     if q_lower in {"fav", "favs", "избранное", "лайки"}:
         favs = await storage.get_favorites(user_id, limit=20)
-        cached_map = await storage.get_any_cached_audio_batch(favs, default_q)
+        cached_map = await storage.get_any_cached_audio_batch(favs, TARGET_QUALITY)
         results: list[InlineQueryResultCachedAudio | InlineQueryResultArticle] = []
         for track in favs:
             hit = cached_map.get(track.key)
@@ -90,16 +88,15 @@ async def on_inline_query(
                     InlineQueryResultCachedAudio(
                         id=f"c_{track.key}_{q}",
                         audio_file_id=fid,
-                        caption=f"❤️ {html.escape(track.display_name)} · <b>{q} kbps</b>",
                     )
                 )
         await inline_query.answer(results=results[:20], cache_time=10, is_personal=True)
         return
 
-    # 3. Inline shortcut: '@bot top' -> top bot cached tracks
+    # 3. Shortcut: '@bot top' -> popular tracks
     if q_lower in {"top", "топ", "чарты"}:
         top_tracks = await storage.get_top_bot_tracks(limit=20)
-        cached_map = await storage.get_any_cached_audio_batch(top_tracks, default_q)
+        cached_map = await storage.get_any_cached_audio_batch(top_tracks, TARGET_QUALITY)
         results = []
         for track in top_tracks:
             hit = cached_map.get(track.key)
@@ -109,13 +106,12 @@ async def on_inline_query(
                     InlineQueryResultCachedAudio(
                         id=f"c_{track.key}_{q}",
                         audio_file_id=fid,
-                        caption=f"🔥 {html.escape(track.display_name)} · <b>{q} kbps</b>",
                     )
                 )
         await inline_query.answer(results=results[:20], cache_time=20, is_personal=False)
         return
 
-    # 4. Fast SoundCloud API v2 search (~200ms)
+    # 4. Fast search
     try:
         search_res = await music_service.search_rich(query, limit=15)
         tracks = search_res.tracks
@@ -124,7 +120,7 @@ async def on_inline_query(
         await inline_query.answer(results=[], cache_time=5, is_personal=True)
         return
 
-    cached_map = await storage.get_any_cached_audio_batch(tracks, default_q)
+    cached_map = await storage.get_any_cached_audio_batch(tracks, TARGET_QUALITY)
     results = []
     direct_inline_enabled = settings.cache_chat_id is not None
 
@@ -136,25 +132,21 @@ async def on_inline_query(
                 InlineQueryResultCachedAudio(
                     id=f"c_{track.key}_{q}",
                     audio_file_id=file_id,
-                    caption=f"🎧 {html.escape(track.display_name)} · <b>{q} kbps</b>",
                 )
             )
             continue
 
-        provider_label = PROVIDER_LABELS.get(track.provider, track.provider)
         if direct_inline_enabled:
-            # Telegram fires chosen_inline_result when reply_markup is attached, allowing
-            # background download + edit_message_media directly in the friend's chat!
             results.append(
                 InlineQueryResultArticle(
                     id=f"u_{track.key}",
                     title=track.title,
-                    description=f"⬇️ {track.artist} · {format_duration(track.duration)} · {provider_label}",
+                    description=f"{track.artist} · {format_duration(track.duration)}",
                     thumbnail_url=track.thumbnail_url,
                     input_message_content=InputTextMessageContent(
                         message_text=(
-                            f"⏳ Загружаю <b>{html.escape(track.display_name)}</b>...\n"
-                            "<i>Через пару секунд сообщение автоматически превратится в аудио.</i>"
+                            f"⬇️ Загружаю <b>{html.escape(track.display_name)}</b>...\n"
+                            "<i>Через пару секунд здесь появится аудио.</i>"
                         )
                     ),
                     reply_markup=InlineKeyboardMarkup(
@@ -171,7 +163,7 @@ async def on_inline_query(
                     inline_keyboard=[
                         [
                             InlineKeyboardButton(
-                                text="⬇️ Скачать (128 / 192 / 320 kbps)",
+                                text="⬇️ Скачать трек",
                                 url=deep_link,
                             )
                         ]
@@ -184,14 +176,13 @@ async def on_inline_query(
                 InlineQueryResultArticle(
                     id=f"a_{track.key}",
                     title=track.title,
-                    description=f"{track.artist} · {format_duration(track.duration)} · {provider_label}",
+                    description=f"{track.artist} · {format_duration(track.duration)}",
                     thumbnail_url=track.thumbnail_url,
                     input_message_content=InputTextMessageContent(
                         message_text=(
                             f"🎵 <b>{html.escape(track.title)}</b>\n"
                             f"👤 {html.escape(track.artist)}\n"
-                            f"⏱ {format_duration(track.duration)} · 📡 {html.escape(provider_label)}\n\n"
-                            "Нажмите кнопку ниже, чтобы выбрать качество и скачать трек:"
+                            f"⏱ {format_duration(track.duration)}"
                         )
                     ),
                     reply_markup=reply_markup,
@@ -210,7 +201,7 @@ async def on_chosen_inline_result(
     settings: Settings,
     music_service: MusicService | None = None,
 ) -> None:
-    """When CACHE_CHAT_ID is set, silently upload uncached track & swap inline message into audio."""
+    """When CACHE_CHAT_ID is set, silently upload uncached track & swap message into audio."""
     if not settings.cache_chat_id or not chosen.inline_message_id:
         return
     if not chosen.result_id.startswith("u_"):
@@ -222,7 +213,7 @@ async def on_chosen_inline_result(
         return
 
     user_id = chosen.from_user.id
-    quality = await storage.get_user_quality(user_id, settings.default_quality)
+    quality = TARGET_QUALITY
 
     file_id = await storage.get_cached_audio_for_track(track, quality)
     result = None
@@ -245,10 +236,18 @@ async def on_chosen_inline_result(
                         if result.thumbnail_bytes
                         else None
                     )
-                    assert result.file_path is not None
+                    if result.audio_bytes is not None:
+                        audio_input = BufferedInputFile(
+                            result.audio_bytes, filename=result.filename
+                        )
+                    else:
+                        assert result.file_path is not None
+                        audio_input = FSInputFile(
+                            result.file_path, filename=result.filename
+                        )
                     uploaded = await bot.send_audio(
                         chat_id=settings.cache_chat_id,
-                        audio=FSInputFile(result.file_path, filename=result.filename),
+                        audio=audio_input,
                         title=track.title,
                         performer=track.artist,
                         duration=result.duration or None,
@@ -273,7 +272,6 @@ async def on_chosen_inline_result(
                     title=track.title,
                     performer=track.artist,
                     duration=track.duration or None,
-                    caption=f"🎧 {html.escape(track.display_name)} · <b>{quality} kbps</b>",
                 ),
             )
             await storage.record_download(user_id, track.key, quality)
@@ -282,7 +280,7 @@ async def on_chosen_inline_result(
         try:
             await bot.edit_message_text(
                 inline_message_id=chosen.inline_message_id,
-                text=f"❌ Не удалось загрузить <b>{html.escape(track.display_name)}</b> в inline-режиме.",
+                text=f"❌ Не удалось отправить <b>{html.escape(track.display_name)}</b> в этот чат.",
             )
         except Exception:  # noqa: BLE001
             pass

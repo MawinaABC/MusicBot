@@ -56,7 +56,7 @@ async def test_live_soundcloud_search_and_download(tmp_path: Path) -> None:
         webhook_path="/webhook/test",
         host="127.0.0.1",
         port=10000,
-        default_quality=192,
+        default_quality=320,
         max_duration_sec=900,
         max_file_size_mb=48,
         search_limit=10,
@@ -82,36 +82,31 @@ async def test_live_soundcloud_search_and_download(tmp_path: Path) -> None:
             assert tracks, f"Expected SoundCloud tracks for query {query!r}"
             assert provider == "soundcloud"
 
-        # 2. Download Stress Relief - late night drive home at 128 kbps and 320 kbps
+        # 2. Download Stress Relief - late night drive home in best available quality (320k max)
         matches, _ = await service.search("Stress Relief late night drive home", limit=5)
         assert matches
         target = matches[0]
 
-        res_128 = await downloader.download(target, quality=128)
+        res = await downloader.download(target, quality=320)
         try:
-            assert res_128.file_path is not None and res_128.file_path.exists()
-            assert res_128.file_size > 100_000
-            codec_128, _br_128 = _ffprobe_audio_info(res_128.file_path)
-            assert codec_128 in {"aac", "mp3"}
-            if res_128.thumbnail_bytes is not None:
-                assert res_128.thumbnail_bytes.startswith(b"\xff\xd8")
-            temp_128 = res_128.temp_dir
+            assert res.file_size > 100_000
+            if res.file_path is not None:
+                assert res.file_path.exists()
+                probe_path = res.file_path
+            else:
+                assert res.audio_bytes is not None
+                probe_path = tmp_path / "ram_probe.mp3"
+                probe_path.write_bytes(res.audio_bytes)
+            codec, _br = _ffprobe_audio_info(probe_path)
+            assert codec in {"aac", "mp3"}
+            if res.thumbnail_bytes is not None:
+                assert res.thumbnail_bytes.startswith(b"\xff\xd8")
+            temp_dir = res.temp_dir
         finally:
-            if res_128.temp_dir is not None:
-                shutil.rmtree(res_128.temp_dir, ignore_errors=True)
-        assert temp_128 is not None and not temp_128.exists()
-
-        res_320 = await downloader.download(target, quality=320)
-        try:
-            assert res_320.file_path is not None and res_320.file_path.exists()
-            assert res_320.file_size > 100_000
-            codec_320, _br_320 = _ffprobe_audio_info(res_320.file_path)
-            assert codec_320 in {"aac", "mp3"}
-            temp_320 = res_320.temp_dir
-        finally:
-            if res_320.temp_dir is not None:
-                shutil.rmtree(res_320.temp_dir, ignore_errors=True)
-        assert temp_320 is not None and not temp_320.exists()
+            if res.temp_dir is not None:
+                shutil.rmtree(res.temp_dir, ignore_errors=True)
+        if temp_dir is not None:
+            assert not temp_dir.exists()
     finally:
         await downloader.http_client.close()
         await storage.close()

@@ -1,24 +1,33 @@
-"""SQLite v2 persistence: tracks, caches, user settings, library, playlists, history, and stats."""
+"""SQLite L1 persistence + RAM cache + async write-behind Cloud DB sync (Turso / PostgreSQL)."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from src.cache import TTLCache
 from src.models import (
     ALLOWED_QUALITIES,
+    TARGET_QUALITY,
+    AdminStats,
     Playlist,
     Track,
     UserSettings,
     UserStats,
     make_track_fingerprint,
 )
+
+if TYPE_CHECKING:
+    from src.cloud_db import CloudDatabase
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,12 +43,38 @@ class SearchSessionData:
 
 
 class Storage:
-    """Thread-safe async wrapper around SQLite (WAL mode) with safe auto-migrations."""
+    """Thread-safe async SQLite L1 + RAM cache with optional persistent Cloud DB sync."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        cloud_db: CloudDatabase | None = None,
+    ) -> None:
         self.db_path = db_path
+        self.cloud_db = cloud_db
+        self._cloud_ready = False
         self._lock = asyncio.Lock()
         self._conn: sqlite3.Connection | None = None
+
+        # Ultra-fast L1 RAM caches (<0.05ms lookups)
+        self._track_cache: TTLCache[str, Track] = TTLCache(
+            max_entries=1024, ttl_sec=1800.0
+        )
+        self._audio_cache: TTLCache[tuple[str, int], str] = TTLCache(
+            max_entries=2048, ttl_sec=3600.0
+        )
+        self._fp_cache: TTLCache[tuple[str, int], str] = TTLCache(
+            max_entries=2048, ttl_sec=3600.0
+        )
+        self._settings_cache: TTLCache[int, UserSettings] = TTLCache(
+            max_entries=1024, ttl_sec=1800.0
+        )
+
+        # Write-behind async cloud sync queue
+        self._sync_queue: asyncio.Queue[tuple[str, tuple[Any, ...]] | None] = (
+            asyncio.Queue(maxsize=4096)
+        )
+        self._sync_worker_task: asyncio.Task[None] | None = None
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,7 +119,18 @@ class Storage:
                 play_count INTEGER NOT NULL DEFAULT 0,
                 like_count INTEGER NOT NULL DEFAULT 0,
                 stream_url TEXT,
+                hls_url TEXT,
+                stream_codec TEXT,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                first_seen_at INTEGER NOT NULL,
+                last_seen_at INTEGER NOT NULL,
+                interactions_count INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS audio_cache (
@@ -201,19 +247,25 @@ class Storage:
                 ON download_history (track_key);
             CREATE INDEX IF NOT EXISTS idx_search_history_user_created
                 ON search_history (user_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_users_last_seen
+                ON users (last_seen_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_users_first_seen
+                ON users (first_seen_at DESC);
             """
         )
 
-        # Safe forward migrations for databases upgraded from v1
+        # Safe forward migrations for databases upgraded from v1/v2
         self._ensure_column(self._conn, "tracks", "extra_urls_json", "TEXT NOT NULL DEFAULT '[]'")
         self._ensure_column(self._conn, "tracks", "artist_id", "TEXT")
         self._ensure_column(self._conn, "tracks", "genre", "TEXT")
         self._ensure_column(self._conn, "tracks", "play_count", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column(self._conn, "tracks", "like_count", "INTEGER NOT NULL DEFAULT 0")
         self._ensure_column(self._conn, "tracks", "stream_url", "TEXT")
+        self._ensure_column(self._conn, "tracks", "hls_url", "TEXT")
+        self._ensure_column(self._conn, "tracks", "stream_codec", "TEXT")
 
         self._ensure_column(self._conn, "user_settings", "auto_clean", "INTEGER NOT NULL DEFAULT 1")
-        self._ensure_column(self._conn, "user_settings", "quick_download", "INTEGER NOT NULL DEFAULT 0")
+        self._ensure_column(self._conn, "user_settings", "quick_download", "INTEGER NOT NULL DEFAULT 1")
         self._ensure_column(
             self._conn, "user_settings", "show_track_actions", "INTEGER NOT NULL DEFAULT 1"
         )
@@ -230,11 +282,539 @@ class Storage:
 
         self._conn.commit()
 
+    def _apply_hydration_snapshot_sync(self, snapshot: dict[str, Any]) -> dict[str, int]:
+        """Hydrate local SQLite L1 from Cloud DB snapshot on startup (idempotent)."""
+        conn = self._require_conn()
+        counts: dict[str, int] = {}
+
+        users = snapshot.get("users") or []
+        if users:
+            conn.executemany(
+                """
+                INSERT INTO users
+                    (user_id, username, first_name, first_seen_at, last_seen_at, interactions_count)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    username = COALESCE(excluded.username, users.username),
+                    first_name = COALESCE(excluded.first_name, users.first_name),
+                    first_seen_at = MIN(users.first_seen_at, excluded.first_seen_at),
+                    last_seen_at = MAX(users.last_seen_at, excluded.last_seen_at),
+                    interactions_count = MAX(users.interactions_count, excluded.interactions_count)
+                """,
+                [
+                    (
+                        int(u["user_id"]),
+                        u.get("username"),
+                        u.get("first_name"),
+                        int(u.get("first_seen_at") or 0),
+                        int(u.get("last_seen_at") or 0),
+                        int(u.get("interactions_count") or 1),
+                    )
+                    for u in users
+                ],
+            )
+        counts["users"] = len(users)
+
+        kv_rows = snapshot.get("kv") or []
+        if kv_rows:
+            conn.executemany(
+                """
+                INSERT INTO kv_store (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = CASE WHEN excluded.updated_at >= kv_store.updated_at THEN excluded.value ELSE kv_store.value END,
+                    updated_at = MAX(kv_store.updated_at, excluded.updated_at)
+                """,
+                [(str(r["key"]), str(r["value"]), int(r.get("updated_at") or 0)) for r in kv_rows],
+            )
+        counts["kv"] = len(kv_rows)
+
+        settings_rows = snapshot.get("user_settings") or []
+        if settings_rows:
+            conn.executemany(
+                """
+                INSERT INTO user_settings
+                    (user_id, quality, auto_clean, quick_download, show_track_actions, updated_at)
+                VALUES (?, ?, ?, 1, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    auto_clean = CASE WHEN excluded.updated_at >= user_settings.updated_at THEN excluded.auto_clean ELSE user_settings.auto_clean END,
+                    show_track_actions = CASE WHEN excluded.updated_at >= user_settings.updated_at THEN excluded.show_track_actions ELSE user_settings.show_track_actions END,
+                    updated_at = MAX(user_settings.updated_at, excluded.updated_at)
+                """,
+                [
+                    (
+                        int(r["user_id"]),
+                        TARGET_QUALITY,
+                        int(r.get("auto_clean") if r.get("auto_clean") is not None else 1),
+                        int(r.get("show_track_actions") if r.get("show_track_actions") is not None else 1),
+                        int(r.get("updated_at") or 0),
+                    )
+                    for r in settings_rows
+                ],
+            )
+        counts["settings"] = len(settings_rows)
+
+        tracks_rows = snapshot.get("tracks") or []
+        if tracks_rows:
+            conn.executemany(
+                """
+                INSERT INTO tracks (
+                    key, raw_id, provider, title, artist, duration, url,
+                    thumbnail_url, album, extra_urls_json, artist_id, genre,
+                    play_count, like_count, stream_url, hls_url, stream_codec, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE tracks.duration END,
+                    url = excluded.url,
+                    thumbnail_url = COALESCE(excluded.thumbnail_url, tracks.thumbnail_url),
+                    album = COALESCE(excluded.album, tracks.album),
+                    artist_id = COALESCE(excluded.artist_id, tracks.artist_id),
+                    genre = COALESCE(excluded.genre, tracks.genre),
+                    play_count = MAX(tracks.play_count, excluded.play_count),
+                    like_count = MAX(tracks.like_count, excluded.like_count),
+                    stream_url = COALESCE(excluded.stream_url, tracks.stream_url),
+                    hls_url = COALESCE(excluded.hls_url, tracks.hls_url),
+                    stream_codec = COALESCE(excluded.stream_codec, tracks.stream_codec),
+                    updated_at = MAX(tracks.updated_at, excluded.updated_at)
+                """,
+                [
+                    (
+                        str(t["key"]),
+                        str(t["raw_id"]),
+                        str(t["provider"]),
+                        str(t["title"]),
+                        str(t["artist"]),
+                        int(t.get("duration") or 0),
+                        str(t["url"]),
+                        t.get("thumbnail_url"),
+                        t.get("album"),
+                        str(t.get("extra_urls_json") or "[]"),
+                        t.get("artist_id"),
+                        t.get("genre"),
+                        int(t.get("play_count") or 0),
+                        int(t.get("like_count") or 0),
+                        t.get("stream_url"),
+                        t.get("hls_url"),
+                        t.get("stream_codec"),
+                        int(t.get("updated_at") or 0),
+                    )
+                    for t in tracks_rows
+                ],
+            )
+        counts["tracks"] = len(tracks_rows)
+
+        ac_rows = snapshot.get("audio_cache") or []
+        if ac_rows:
+            conn.executemany(
+                """
+                INSERT INTO audio_cache (track_key, quality, file_id, file_size, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(track_key, quality) DO UPDATE SET
+                    file_id = CASE WHEN excluded.created_at >= audio_cache.created_at THEN excluded.file_id ELSE audio_cache.file_id END,
+                    file_size = CASE WHEN excluded.created_at >= audio_cache.created_at THEN excluded.file_size ELSE audio_cache.file_size END,
+                    created_at = MAX(audio_cache.created_at, excluded.created_at)
+                """,
+                [
+                    (
+                        str(r["track_key"]),
+                        int(r["quality"]),
+                        str(r["file_id"]),
+                        int(r.get("file_size") or 0),
+                        int(r.get("created_at") or 0),
+                    )
+                    for r in ac_rows
+                ],
+            )
+        counts["audio_cache"] = len(ac_rows)
+
+        fp_rows = snapshot.get("audio_fp_cache") or []
+        if fp_rows:
+            conn.executemany(
+                """
+                INSERT INTO audio_fingerprint_cache (fingerprint, quality, file_id, file_size, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(fingerprint, quality) DO UPDATE SET
+                    file_id = CASE WHEN excluded.created_at >= audio_fingerprint_cache.created_at THEN excluded.file_id ELSE audio_fingerprint_cache.file_id END,
+                    file_size = CASE WHEN excluded.created_at >= audio_fingerprint_cache.created_at THEN excluded.file_size ELSE audio_fingerprint_cache.file_size END,
+                    created_at = MAX(audio_fingerprint_cache.created_at, excluded.created_at)
+                """,
+                [
+                    (
+                        str(r["fingerprint"]),
+                        int(r["quality"]),
+                        str(r["file_id"]),
+                        int(r.get("file_size") or 0),
+                        int(r.get("created_at") or 0),
+                    )
+                    for r in fp_rows
+                ],
+            )
+        counts["audio_fp_cache"] = len(fp_rows)
+
+        fav_rows = snapshot.get("favorites") or []
+        if fav_rows:
+            conn.executemany(
+                "INSERT OR IGNORE INTO favorites (user_id, track_key, created_at) VALUES (?, ?, ?)",
+                [
+                    (int(r["user_id"]), str(r["track_key"]), int(r.get("created_at") or 0))
+                    for r in fav_rows
+                ],
+            )
+        counts["favorites"] = len(fav_rows)
+
+        pl_rows = snapshot.get("playlists") or []
+        share_to_id: dict[str, int] = {}
+        for pl in pl_rows:
+            sc = str(pl["share_code"]).strip().lower()
+            conn.execute(
+                """
+                INSERT INTO playlists (share_code, user_id, name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(share_code) DO UPDATE SET
+                    name = excluded.name,
+                    updated_at = MAX(playlists.updated_at, excluded.updated_at)
+                """,
+                (
+                    sc,
+                    int(pl["user_id"]),
+                    str(pl["name"]),
+                    int(pl.get("created_at") or 0),
+                    int(pl.get("updated_at") or 0),
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM playlists WHERE share_code = ?", (sc,)
+            ).fetchone()
+            if row:
+                share_to_id[sc] = int(row["id"])
+        counts["playlists"] = len(pl_rows)
+
+        plt_rows = snapshot.get("playlist_tracks") or []
+        plt_inserts: list[tuple[int, str, int, int]] = []
+        for item in plt_rows:
+            sc = str(item["share_code"]).strip().lower()
+            pid = share_to_id.get(sc)
+            if pid is not None:
+                plt_inserts.append(
+                    (
+                        pid,
+                        str(item["track_key"]),
+                        int(item.get("position") or 0),
+                        int(item.get("added_at") or 0),
+                    )
+                )
+        if plt_inserts:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_key, position, added_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                plt_inserts,
+            )
+        counts["playlist_tracks"] = len(plt_inserts)
+
+        dl_rows = snapshot.get("downloads") or []
+        if dl_rows:
+            existing_dl = int(
+                conn.execute("SELECT COUNT(*) FROM download_history").fetchone()[0]
+            )
+            if existing_dl == 0:
+                conn.executemany(
+                    """
+                    INSERT INTO download_history (user_id, track_key, quality, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            int(r["user_id"]),
+                            str(r["track_key"]),
+                            int(r.get("quality") or TARGET_QUALITY),
+                            int(r.get("created_at") or 0),
+                        )
+                        for r in dl_rows
+                    ],
+                )
+        counts["downloads"] = len(dl_rows)
+
+        conn.commit()
+        return counts
+
+    def _export_cloud_snapshot_sync(self, max_cached_tracks: int = 8000) -> dict[str, Any]:
+        """Export full persistent state from local SQLite for Telegram Cloud snapshot sync."""
+        conn = self._require_conn()
+        users = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT user_id, username, first_name, first_seen_at, last_seen_at, interactions_count FROM users"
+            ).fetchall()
+        ]
+        kv = [
+            dict(r)
+            for r in conn.execute("SELECT key, value, updated_at FROM kv_store").fetchall()
+        ]
+        user_settings = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT user_id, auto_clean, show_track_actions, updated_at FROM user_settings"
+            ).fetchall()
+        ]
+        audio_cache = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT track_key, quality, file_id, file_size, created_at FROM audio_cache ORDER BY created_at DESC LIMIT ?",
+                (max_cached_tracks,),
+            ).fetchall()
+        ]
+        audio_fp_cache = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT fingerprint, quality, file_id, file_size, created_at FROM audio_fingerprint_cache ORDER BY created_at DESC LIMIT ?",
+                (max_cached_tracks,),
+            ).fetchall()
+        ]
+        favorites = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT user_id, track_key, created_at FROM favorites"
+            ).fetchall()
+        ]
+        playlists = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT share_code, user_id, name, created_at, updated_at FROM playlists"
+            ).fetchall()
+        ]
+        playlist_tracks = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT p.share_code, pt.track_key, pt.position, pt.added_at
+                FROM playlist_tracks pt
+                JOIN playlists p ON p.id = pt.playlist_id
+                """
+            ).fetchall()
+        ]
+        downloads = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT user_id, track_key, quality, created_at
+                FROM download_history
+                ORDER BY created_at DESC
+                LIMIT 50000
+                """
+            ).fetchall()
+        ]
+        # Only persist tracks actually referenced by cache, favorites, playlists, or recent downloads
+        tracks = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT key, raw_id, provider, title, artist, duration, url,
+                       thumbnail_url, album, extra_urls_json, artist_id, genre,
+                       play_count, like_count, stream_url, hls_url, stream_codec, updated_at
+                FROM tracks
+                WHERE key IN (SELECT track_key FROM audio_cache)
+                   OR key IN (SELECT track_key FROM favorites)
+                   OR key IN (SELECT track_key FROM playlist_tracks)
+                   OR key IN (SELECT track_key FROM download_history)
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max_cached_tracks,),
+            ).fetchall()
+        ]
+        return {
+            "version": 1,
+            "users": users,
+            "kv": kv,
+            "user_settings": user_settings,
+            "audio_cache": audio_cache,
+            "audio_fp_cache": audio_fp_cache,
+            "favorites": favorites,
+            "playlists": playlists,
+            "playlist_tracks": playlist_tracks,
+            "downloads": downloads,
+            "tracks": tracks,
+        }
+
+    async def export_cloud_snapshot(self, max_cached_tracks: int = 8000) -> dict[str, Any]:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._export_cloud_snapshot_sync, max_cached_tracks
+            )
+
+    def _enqueue_cloud(self, op: str, *args: Any) -> None:
+        if self.cloud_db is None or not self._cloud_ready:
+            return
+        try:
+            self._sync_queue.put_nowait((op, args))
+        except asyncio.QueueFull:
+            LOGGER.debug("Cloud sync queue full; dropping %s", op)
+
+    async def _execute_cloud_job(self, op: str, args: tuple[Any, ...]) -> None:
+        assert self.cloud_db is not None
+        if op == "upsert_user":
+            user_id, username, first_name, now = args
+            await self.cloud_db.upsert_user(user_id, username, first_name, now)
+        elif op == "save_audio_cache":
+            track_key, quality, file_id, file_size, now, track = args
+            if track is not None:
+                await self.cloud_db.upsert_tracks([track], now)
+            fp = (
+                make_track_fingerprint(track.artist, track.title, track.duration)
+                if track is not None
+                else None
+            )
+            await self.cloud_db.upsert_audio_cache(
+                track_key, quality, file_id, file_size, now, fingerprint=fp
+            )
+        elif op == "delete_audio_cache":
+            track_key, quality, fp = args
+            await self.cloud_db.delete_audio_cache(track_key, quality, fingerprint=fp)
+        elif op == "user_settings":
+            user_id, auto_clean, show_track_actions, now = args
+            await self.cloud_db.upsert_user_settings(
+                user_id, auto_clean, show_track_actions, now
+            )
+        elif op == "favorite":
+            user_id, track_key, added, now, track = args
+            if added and track is not None:
+                await self.cloud_db.upsert_tracks([track], now)
+            await self.cloud_db.set_favorite(user_id, track_key, added, now)
+        elif op == "upsert_playlist":
+            share_code, user_id, name, created_at, updated_at = args
+            await self.cloud_db.upsert_playlist(
+                share_code, user_id, name, created_at, updated_at
+            )
+        elif op == "delete_playlist":
+            share_code, user_id = args
+            await self.cloud_db.delete_playlist(share_code, user_id)
+        elif op == "playlist_track":
+            share_code, track_key, added, position, now, track = args
+            if added and track is not None:
+                await self.cloud_db.upsert_tracks([track], now)
+            await self.cloud_db.set_playlist_track(
+                share_code, track_key, added, position, now
+            )
+        elif op == "record_download":
+            user_id, track_key, quality, now = args
+            await self.cloud_db.record_download(user_id, track_key, quality, now)
+        elif op == "set_kv":
+            key, value, now = args
+            await self.cloud_db.set_kv(key, value, now)
+        elif op == "sync_tracks":
+            tracks, now = args
+            await self.cloud_db.upsert_tracks(tracks, now)
+
+    async def _cloud_sync_loop(self) -> None:
+        while True:
+            item = await self._sync_queue.get()
+            if item is None:
+                self._sync_queue.task_done()
+                break
+            op, args = item
+            try:
+                for attempt in range(2):
+                    try:
+                        await self._execute_cloud_job(op, args)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        if attempt == 0:
+                            await asyncio.sleep(0.4)
+                        else:
+                            LOGGER.warning("Cloud sync op %s failed: %s", op, exc)
+            finally:
+                self._sync_queue.task_done()
+
+    async def flush_cloud_sync(self, timeout_sec: float = 5.0) -> bool:
+        """Wait for all queued background cloud sync jobs (and snapshot upload) to finish."""
+        if self.cloud_db is None or not self._cloud_ready:
+            return False
+        try:
+            await asyncio.wait_for(self._sync_queue.join(), timeout=timeout_sec)
+            flush_fn = getattr(self.cloud_db, "flush_snapshot", None)
+            if callable(flush_fn):
+                return bool(
+                    await asyncio.wait_for(flush_fn(force=True), timeout=timeout_sec)
+                )
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    @property
+    def is_cloud_connected(self) -> bool:
+        return bool(self.cloud_db is not None and self._cloud_ready)
+
+    @property
+    def pending_sync_jobs(self) -> int:
+        return self._sync_queue.qsize()
+
     async def init(self) -> None:
         async with self._lock:
             await asyncio.to_thread(self._init_sync)
 
+        if self.cloud_db is not None:
+            bind_fn = getattr(self.cloud_db, "bind_local_providers", None)
+            if callable(bind_fn):
+                async def _local_stats() -> AdminStats:
+                    async with self._lock:
+                        return await asyncio.to_thread(
+                            self._get_local_admin_stats_sync, int(time.time())
+                        )
+
+                bind_fn(self.export_cloud_snapshot, _local_stats)
+
+            try:
+                await self.cloud_db.init()
+                snapshot = await self.cloud_db.load_hydration_snapshot()
+                if snapshot:
+                    async with self._lock:
+                        counts = await asyncio.to_thread(
+                            self._apply_hydration_snapshot_sync, snapshot
+                        )
+                else:
+                    counts = {}
+                self._cloud_ready = True
+                self._sync_worker_task = asyncio.create_task(
+                    self._cloud_sync_loop(), name="cloud_sync_worker"
+                )
+                LOGGER.info(
+                    "Hydrated local L1 SQLite from %s: %s",
+                    self.cloud_db.backend_name,
+                    counts,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._cloud_ready = False
+                LOGGER.warning(
+                    "Cloud DB (%s) init failed; continuing on local SQLite: %s",
+                    self.cloud_db.backend_name,
+                    exc,
+                )
+
     async def close(self) -> None:
+        if self._sync_worker_task is not None:
+            await self.flush_cloud_sync(timeout_sec=5.0)
+            try:
+                self._sync_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                self._sync_worker_task.cancel()
+            try:
+                await asyncio.wait_for(self._sync_worker_task, timeout=3.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self._sync_worker_task.cancel()
+            self._sync_worker_task = None
+
+        if self.cloud_db is not None:
+            try:
+                await self.cloud_db.close()
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Cloud DB close error: %s", exc)
+            self._cloud_ready = False
+
         async with self._lock:
             if self._conn is not None:
                 await asyncio.to_thread(self._conn.close)
@@ -269,7 +849,51 @@ class Storage:
             play_count=int(row["play_count"] or 0) if "play_count" in keys else 0,
             like_count=int(row["like_count"] or 0) if "like_count" in keys else 0,
             stream_url=row["stream_url"] if "stream_url" in keys else None,
+            hls_url=row["hls_url"] if "hls_url" in keys else None,
+            stream_codec=row["stream_codec"] if "stream_codec" in keys else None,
         )
+
+    # ------------------------------------------------------------------ Users
+
+    def _touch_user_sync(
+        self,
+        user_id: int,
+        username: str | None,
+        first_name: str | None,
+        now: int,
+    ) -> None:
+        if not user_id:
+            return
+        conn = self._require_conn()
+        conn.execute(
+            """
+            INSERT INTO users
+                (user_id, username, first_name, first_seen_at, last_seen_at, interactions_count)
+            VALUES (?, ?, ?, ?, ?, 1)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = COALESCE(excluded.username, users.username),
+                first_name = COALESCE(excluded.first_name, users.first_name),
+                last_seen_at = MAX(users.last_seen_at, excluded.last_seen_at),
+                interactions_count = users.interactions_count + 1
+            """,
+            (user_id, username, first_name, now, now),
+        )
+        conn.commit()
+
+    async def touch_user(
+        self,
+        user_id: int,
+        username: str | None = None,
+        first_name: str | None = None,
+    ) -> None:
+        if not user_id:
+            return
+        now = int(time.time())
+        async with self._lock:
+            await asyncio.to_thread(
+                self._touch_user_sync, user_id, username, first_name, now
+            )
+        self._enqueue_cloud("upsert_user", user_id, username, first_name, now)
 
     # ------------------------------------------------------------------ Tracks
 
@@ -281,8 +905,9 @@ class Storage:
             INSERT INTO tracks (
                 key, raw_id, provider, title, artist, duration, url,
                 thumbnail_url, album, extra_urls_json,
-                artist_id, genre, play_count, like_count, stream_url, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                artist_id, genre, play_count, like_count,
+                stream_url, hls_url, stream_codec, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(key) DO UPDATE SET
                 title = excluded.title,
                 artist = excluded.artist,
@@ -296,6 +921,8 @@ class Storage:
                 play_count = MAX(tracks.play_count, excluded.play_count),
                 like_count = MAX(tracks.like_count, excluded.like_count),
                 stream_url = COALESCE(excluded.stream_url, tracks.stream_url),
+                hls_url = COALESCE(excluded.hls_url, tracks.hls_url),
+                stream_codec = COALESCE(excluded.stream_codec, tracks.stream_codec),
                 updated_at = excluded.updated_at
             """,
             [
@@ -315,6 +942,8 @@ class Storage:
                     t.play_count,
                     t.like_count,
                     t.stream_url,
+                    t.hls_url,
+                    t.stream_codec,
                     now,
                 )
                 for t in tracks
@@ -325,6 +954,8 @@ class Storage:
     async def save_tracks(self, tracks: list[Track]) -> None:
         if not tracks:
             return
+        for t in tracks:
+            self._track_cache.set(t.key, t)
         async with self._lock:
             await asyncio.to_thread(self._save_tracks_sync, tracks)
 
@@ -334,8 +965,14 @@ class Storage:
         return self._row_to_track(row) if row else None
 
     async def get_track(self, key: str) -> Track | None:
+        hit, cached = self._track_cache.get(key)
+        if hit:
+            return cached
         async with self._lock:
-            return await asyncio.to_thread(self._get_track_sync, key)
+            track = await asyncio.to_thread(self._get_track_sync, key)
+        if track is not None:
+            self._track_cache.set(key, track)
+        return track
 
     def _get_tracks_by_keys_sync(self, keys: list[str]) -> list[Track]:
         if not keys:
@@ -349,8 +986,25 @@ class Storage:
         return [by_key[k] for k in keys if k in by_key]
 
     async def get_tracks_by_keys(self, keys: list[str]) -> list[Track]:
+        if not keys:
+            return []
+        # Fast-path: if every requested key is hot in L1 RAM cache, avoid SQLite completely
+        cached_map: dict[str, Track] = {}
+        missing: list[str] = []
+        for k in keys:
+            hit, tr = self._track_cache.get(k)
+            if hit and tr is not None:
+                cached_map[k] = tr
+            else:
+                missing.append(k)
+        if not missing:
+            return [cached_map[k] for k in keys if k in cached_map]
         async with self._lock:
-            return await asyncio.to_thread(self._get_tracks_by_keys_sync, keys)
+            fetched = await asyncio.to_thread(self._get_tracks_by_keys_sync, missing)
+        for tr in fetched:
+            self._track_cache.set(tr.key, tr)
+            cached_map[tr.key] = tr
+        return [cached_map[k] for k in keys if k in cached_map]
 
     # ------------------------------------------------------------ Audio cache
 
@@ -363,8 +1017,14 @@ class Storage:
         return str(row["file_id"]) if row else None
 
     async def get_cached_audio(self, track_key: str, quality: int) -> str | None:
+        hit, fid = self._audio_cache.get((track_key, quality))
+        if hit:
+            return fid
         async with self._lock:
-            return await asyncio.to_thread(self._get_cached_audio_sync, track_key, quality)
+            fid = await asyncio.to_thread(self._get_cached_audio_sync, track_key, quality)
+        if fid:
+            self._audio_cache.set((track_key, quality), fid)
+        return fid
 
     def _get_any_cached_audio_sync(
         self, track_key: str, preferred_quality: int
@@ -418,10 +1078,46 @@ class Storage:
         return str(row_fp["file_id"]) if row_fp else None
 
     async def get_cached_audio_for_track(self, track: Track, quality: int) -> str | None:
+        hit, fid = self._audio_cache.get((track.key, quality))
+        if hit and fid:
+            return fid
+        fp = make_track_fingerprint(track.artist, track.title, track.duration)
+        fp_hit, fp_fid = self._fp_cache.get((fp, quality))
+        if fp_hit and fp_fid:
+            return fp_fid
+
         async with self._lock:
-            return await asyncio.to_thread(
+            fid = await asyncio.to_thread(
                 self._get_cached_audio_for_track_sync, track, quality
             )
+        if fid:
+            self._audio_cache.set((track.key, quality), fid)
+            self._fp_cache.set((fp, quality), fid)
+            return fid
+
+        # Optional fast cloud fallback for tracks older than startup hydration window
+        if self.cloud_db is not None and self._cloud_ready:
+            try:
+                cloud_fid = await asyncio.wait_for(
+                    self.cloud_db.lookup_audio_cache(track.key, quality, fingerprint=fp),
+                    timeout=0.6,
+                )
+                if cloud_fid:
+                    self._audio_cache.set((track.key, quality), cloud_fid)
+                    self._fp_cache.set((fp, quality), cloud_fid)
+                    async with self._lock:
+                        await asyncio.to_thread(
+                            self._save_cached_audio_sync,
+                            track.key,
+                            quality,
+                            cloud_fid,
+                            0,
+                            track,
+                        )
+                    return cloud_fid
+            except Exception:  # noqa: BLE001
+                pass
+        return None
 
     def _get_cached_qualities_for_track_sync(self, track: Track) -> set[int]:
         conn = self._require_conn()
@@ -546,10 +1242,19 @@ class Storage:
         file_size: int,
         track: Track | None = None,
     ) -> None:
+        now = int(time.time())
+        self._audio_cache.set((track_key, quality), file_id)
+        if track is not None:
+            fp = make_track_fingerprint(track.artist, track.title, track.duration)
+            self._fp_cache.set((fp, quality), file_id)
+            self._track_cache.set(track.key, track)
         async with self._lock:
             await asyncio.to_thread(
                 self._save_cached_audio_sync, track_key, quality, file_id, file_size, track
             )
+        self._enqueue_cloud(
+            "save_audio_cache", track_key, quality, file_id, file_size, now, track
+        )
 
     def _delete_cached_audio_sync(
         self, track_key: str, quality: int, track: Track | None = None
@@ -571,10 +1276,19 @@ class Storage:
         self, track_key: str, quality: int, track: Track | None = None
     ) -> None:
         """Purge a stale Telegram file_id entry so the next attempt re-downloads cleanly."""
+        self._audio_cache.invalidate((track_key, quality))
+        fp = (
+            make_track_fingerprint(track.artist, track.title, track.duration)
+            if track is not None
+            else None
+        )
+        if fp is not None:
+            self._fp_cache.invalidate((fp, quality))
         async with self._lock:
             await asyncio.to_thread(
                 self._delete_cached_audio_sync, track_key, quality, track
             )
+        self._enqueue_cloud("delete_audio_cache", track_key, quality, fp)
 
     def _get_recent_cached_tracks_sync(self, limit: int = 10) -> list[tuple[Track, str, int]]:
         conn = self._require_conn()
@@ -666,7 +1380,7 @@ class Storage:
     # ------------------------------------------------------------ User settings
 
     def _get_user_settings_sync(
-        self, user_id: int, default_quality: int = 192
+        self, user_id: int, default_quality: int = TARGET_QUALITY
     ) -> UserSettings:
         conn = self._require_conn()
         row = conn.execute(
@@ -680,26 +1394,31 @@ class Storage:
             user_id=user_id,
             quality=q,
             auto_clean=bool(int(row["auto_clean"])) if row["auto_clean"] is not None else True,
-            quick_download=bool(int(row["quick_download"])) if row["quick_download"] is not None else False,
+            quick_download=True,
             show_track_actions=bool(int(row["show_track_actions"])) if row["show_track_actions"] is not None else True,
         )
 
     async def get_user_settings(
-        self, user_id: int, default_quality: int = 192
+        self, user_id: int, default_quality: int = TARGET_QUALITY
     ) -> UserSettings:
+        hit, cached = self._settings_cache.get(user_id)
+        if hit and cached is not None:
+            return cached
         async with self._lock:
-            return await asyncio.to_thread(
+            cfg = await asyncio.to_thread(
                 self._get_user_settings_sync, user_id, default_quality
             )
+        self._settings_cache.set(user_id, cfg)
+        return cfg
 
     def _get_user_quality_sync(self, user_id: int, default_quality: int) -> int:
         return self._get_user_settings_sync(user_id, default_quality).quality
 
-    async def get_user_quality(self, user_id: int, default_quality: int) -> int:
-        async with self._lock:
-            return await asyncio.to_thread(
-                self._get_user_quality_sync, user_id, default_quality
-            )
+    async def get_user_quality(
+        self, user_id: int, default_quality: int = TARGET_QUALITY
+    ) -> int:
+        cfg = await self.get_user_settings(user_id, default_quality)
+        return cfg.quality
 
     def _set_user_quality_sync(self, user_id: int, quality: int) -> None:
         if quality not in ALLOWED_QUALITIES:
@@ -719,6 +1438,7 @@ class Storage:
         conn.commit()
 
     async def set_user_quality(self, user_id: int, quality: int) -> None:
+        self._settings_cache.invalidate(user_id)
         async with self._lock:
             await asyncio.to_thread(self._set_user_quality_sync, user_id, quality)
 
@@ -732,14 +1452,17 @@ class Storage:
         return bool(int(row["auto_clean"]))
 
     async def get_user_auto_clean(self, user_id: int, default: bool = True) -> bool:
+        hit, cached = self._settings_cache.get(user_id)
+        if hit and cached is not None:
+            return cached.auto_clean
         async with self._lock:
             return await asyncio.to_thread(
                 self._get_user_auto_clean_sync, user_id, default
             )
 
     def _set_user_auto_clean_sync(
-        self, user_id: int, enabled: bool, default_quality: int = 192
-    ) -> None:
+        self, user_id: int, enabled: bool, default_quality: int = TARGET_QUALITY
+    ) -> UserSettings:
         conn = self._require_conn()
         now = int(time.time())
         conn.execute(
@@ -753,62 +1476,71 @@ class Storage:
             (user_id, default_quality, 1 if enabled else 0, now),
         )
         conn.commit()
+        return self._get_user_settings_sync(user_id, default_quality)
 
     async def set_user_auto_clean(
-        self, user_id: int, enabled: bool, default_quality: int = 192
+        self, user_id: int, enabled: bool, default_quality: int = TARGET_QUALITY
     ) -> None:
         async with self._lock:
-            await asyncio.to_thread(
+            cfg = await asyncio.to_thread(
                 self._set_user_auto_clean_sync, user_id, enabled, default_quality
             )
+        self._settings_cache.set(user_id, cfg)
+        self._enqueue_cloud(
+            "user_settings", user_id, cfg.auto_clean, cfg.show_track_actions, int(time.time())
+        )
 
     def _toggle_user_auto_clean_sync(
-        self, user_id: int, default_quality: int = 192
-    ) -> bool:
+        self, user_id: int, default_quality: int = TARGET_QUALITY
+    ) -> UserSettings:
         current = self._get_user_auto_clean_sync(user_id, default=True)
-        new_value = not current
-        self._set_user_auto_clean_sync(user_id, new_value, default_quality=default_quality)
-        return new_value
+        return self._set_user_auto_clean_sync(
+            user_id, not current, default_quality=default_quality
+        )
 
     async def toggle_user_auto_clean(
-        self, user_id: int, default_quality: int = 192
+        self, user_id: int, default_quality: int = TARGET_QUALITY
     ) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(
+            cfg = await asyncio.to_thread(
                 self._toggle_user_auto_clean_sync, user_id, default_quality
             )
+        self._settings_cache.set(user_id, cfg)
+        self._enqueue_cloud(
+            "user_settings", user_id, cfg.auto_clean, cfg.show_track_actions, int(time.time())
+        )
+        return cfg.auto_clean
 
     def _toggle_quick_download_sync(
-        self, user_id: int, default_quality: int = 192
+        self, user_id: int, default_quality: int = TARGET_QUALITY
     ) -> bool:
         conn = self._require_conn()
-        current = self._get_user_settings_sync(user_id, default_quality).quick_download
-        new_val = not current
         now = int(time.time())
         conn.execute(
             """
             INSERT INTO user_settings (user_id, quality, quick_download, updated_at)
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, 1, ?)
             ON CONFLICT(user_id) DO UPDATE SET
-                quick_download = excluded.quick_download,
+                quick_download = 1,
                 updated_at = excluded.updated_at
             """,
-            (user_id, default_quality, 1 if new_val else 0, now),
+            (user_id, default_quality, now),
         )
         conn.commit()
-        return new_val
+        return True
 
     async def toggle_quick_download(
-        self, user_id: int, default_quality: int = 192
+        self, user_id: int, default_quality: int = TARGET_QUALITY
     ) -> bool:
+        self._settings_cache.invalidate(user_id)
         async with self._lock:
             return await asyncio.to_thread(
                 self._toggle_quick_download_sync, user_id, default_quality
             )
 
     def _toggle_track_actions_sync(
-        self, user_id: int, default_quality: int = 192
-    ) -> bool:
+        self, user_id: int, default_quality: int = TARGET_QUALITY
+    ) -> UserSettings:
         conn = self._require_conn()
         current = self._get_user_settings_sync(user_id, default_quality).show_track_actions
         new_val = not current
@@ -824,15 +1556,20 @@ class Storage:
             (user_id, default_quality, 1 if new_val else 0, now),
         )
         conn.commit()
-        return new_val
+        return self._get_user_settings_sync(user_id, default_quality)
 
     async def toggle_track_actions(
-        self, user_id: int, default_quality: int = 192
+        self, user_id: int, default_quality: int = TARGET_QUALITY
     ) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(
+            cfg = await asyncio.to_thread(
                 self._toggle_track_actions_sync, user_id, default_quality
             )
+        self._settings_cache.set(user_id, cfg)
+        self._enqueue_cloud(
+            "user_settings", user_id, cfg.auto_clean, cfg.show_track_actions, int(time.time())
+        )
+        return cfg.show_track_actions
 
     # ------------------------------------------------------------ Cleanup messages
 
@@ -1055,8 +1792,12 @@ class Storage:
         return True
 
     async def toggle_favorite(self, user_id: int, track_key: str) -> bool:
+        now = int(time.time())
         async with self._lock:
-            return await asyncio.to_thread(self._toggle_favorite_sync, user_id, track_key)
+            added = await asyncio.to_thread(self._toggle_favorite_sync, user_id, track_key)
+        track = await self.get_track(track_key) if added else None
+        self._enqueue_cloud("favorite", user_id, track_key, added, now, track)
+        return added
 
     def _is_favorite_sync(self, user_id: int, track_key: str) -> bool:
         conn = self._require_conn()
@@ -1115,22 +1856,37 @@ class Storage:
 
     async def create_playlist(self, user_id: int, name: str) -> Playlist:
         async with self._lock:
-            return await asyncio.to_thread(self._create_playlist_sync, user_id, name)
+            pl = await asyncio.to_thread(self._create_playlist_sync, user_id, name)
+        self._enqueue_cloud(
+            "upsert_playlist", pl.share_code, pl.user_id, pl.name, pl.created_at, pl.created_at
+        )
+        return pl
 
-    def _delete_playlist_sync(self, playlist_id: int, user_id: int) -> bool:
+    def _delete_playlist_sync(self, playlist_id: int, user_id: int) -> str | None:
         conn = self._require_conn()
-        cur = conn.execute(
+        row = conn.execute(
+            "SELECT share_code FROM playlists WHERE id = ? AND user_id = ?",
+            (playlist_id, user_id),
+        ).fetchone()
+        if not row:
+            return None
+        share_code = str(row["share_code"])
+        conn.execute(
             "DELETE FROM playlists WHERE id = ? AND user_id = ?",
             (playlist_id, user_id),
         )
         conn.commit()
-        return cur.rowcount > 0
+        return share_code
 
     async def delete_playlist(self, playlist_id: int, user_id: int) -> bool:
         async with self._lock:
-            return await asyncio.to_thread(
+            share_code = await asyncio.to_thread(
                 self._delete_playlist_sync, playlist_id, user_id
             )
+        if share_code is not None:
+            self._enqueue_cloud("delete_playlist", share_code, user_id)
+            return True
+        return False
 
     def _get_user_playlists_sync(self, user_id: int) -> list[Playlist]:
         conn = self._require_conn()
@@ -1222,13 +1978,14 @@ class Storage:
 
     def _toggle_playlist_track_sync(
         self, playlist_id: int, user_id: int, track_key: str
-    ) -> bool | None:
+    ) -> tuple[bool | None, str | None, int]:
         conn = self._require_conn()
         owner = conn.execute(
-            "SELECT user_id FROM playlists WHERE id = ?", (playlist_id,)
+            "SELECT user_id, share_code FROM playlists WHERE id = ?", (playlist_id,)
         ).fetchone()
         if not owner or int(owner["user_id"]) != user_id:
-            return None
+            return None, None, 0
+        share_code = str(owner["share_code"])
         exists = conn.execute(
             "SELECT 1 FROM playlist_tracks WHERE playlist_id = ? AND track_key = ?",
             (playlist_id, track_key),
@@ -1243,7 +2000,7 @@ class Storage:
                 "UPDATE playlists SET updated_at = ? WHERE id = ?", (now, playlist_id)
             )
             conn.commit()
-            return False
+            return False, share_code, 0
         max_pos_row = conn.execute(
             "SELECT COALESCE(MAX(position), -1) AS mp FROM playlist_tracks WHERE playlist_id = ?",
             (playlist_id,),
@@ -1260,15 +2017,22 @@ class Storage:
             "UPDATE playlists SET updated_at = ? WHERE id = ?", (now, playlist_id)
         )
         conn.commit()
-        return True
+        return True, share_code, next_pos
 
     async def toggle_playlist_track(
         self, playlist_id: int, user_id: int, track_key: str
     ) -> bool | None:
+        now = int(time.time())
         async with self._lock:
-            return await asyncio.to_thread(
+            added, share_code, pos = await asyncio.to_thread(
                 self._toggle_playlist_track_sync, playlist_id, user_id, track_key
             )
+        if added is not None and share_code is not None:
+            track = await self.get_track(track_key) if added else None
+            self._enqueue_cloud(
+                "playlist_track", share_code, track_key, added, pos, now, track
+            )
+        return added
 
     def _get_playlist_tracks_sync(self, playlist_id: int) -> list[Track]:
         conn = self._require_conn()
@@ -1338,19 +2102,35 @@ class Storage:
         self, source_playlist_id: int, target_user_id: int
     ) -> Playlist | None:
         async with self._lock:
-            return await asyncio.to_thread(
+            cloned = await asyncio.to_thread(
                 self._clone_playlist_for_user_sync, source_playlist_id, target_user_id
             )
+        if cloned is not None:
+            now = int(time.time())
+            tracks = await self.get_playlist_tracks(cloned.id)
+            self._enqueue_cloud("sync_tracks", tracks, now)
+            self._enqueue_cloud(
+                "upsert_playlist",
+                cloned.share_code,
+                cloned.user_id,
+                cloned.name,
+                cloned.created_at,
+                now,
+            )
+            for idx, tr in enumerate(tracks):
+                self._enqueue_cloud(
+                    "playlist_track", cloned.share_code, tr.key, True, idx, now, None
+                )
+        return cloned
 
     # ------------------------------------------------------------ History & Stats
 
     def _record_download_sync(
-        self, user_id: int, track_key: str, quality: int
+        self, user_id: int, track_key: str, quality: int, now: int
     ) -> None:
         if not user_id:
             return
         conn = self._require_conn()
-        now = int(time.time())
         conn.execute(
             """
             INSERT INTO download_history (user_id, track_key, quality, created_at)
@@ -1363,10 +2143,14 @@ class Storage:
     async def record_download(
         self, user_id: int, track_key: str, quality: int
     ) -> None:
+        if not user_id:
+            return
+        now = int(time.time())
         async with self._lock:
             await asyncio.to_thread(
-                self._record_download_sync, user_id, track_key, quality
+                self._record_download_sync, user_id, track_key, quality, now
             )
+        self._enqueue_cloud("record_download", user_id, track_key, quality, now)
 
     def _get_user_history_sync(self, user_id: int, limit: int = 30) -> list[Track]:
         conn = self._require_conn()
@@ -1580,8 +2364,10 @@ class Storage:
         conn.commit()
 
     async def set_kv(self, key: str, value: str) -> None:
+        now = int(time.time())
         async with self._lock:
             await asyncio.to_thread(self._set_kv_sync, key, value)
+        self._enqueue_cloud("set_kv", key, value, now)
 
     # ------------------------------------------------------------ Backup & Maintenance
 
@@ -1637,7 +2423,7 @@ class Storage:
             raw_id = str(item.get("raw_id") or "").strip()
             provider = str(item.get("provider") or "soundcloud").strip()
             title = str(item.get("title") or "").strip()
-            artist = str(item.get("artist") or "SoundCloud").strip()
+            artist = str(item.get("artist") or "Неизвестный исполнитель").strip()
             url = str(item.get("url") or "").strip()
             if not key or not raw_id or not title or not url:
                 return None
@@ -1698,9 +2484,90 @@ class Storage:
         self, user_id: int, payload: dict[str, Any]
     ) -> tuple[int, int]:
         async with self._lock:
-            return await asyncio.to_thread(
+            fav_n, pl_n = await asyncio.to_thread(
                 self._import_user_library_sync, user_id, payload
             )
+        if self.is_cloud_connected and (fav_n > 0 or pl_n > 0):
+            now = int(time.time())
+            favs = await self.get_favorites(user_id, limit=500)
+            if favs:
+                self._enqueue_cloud("sync_tracks", favs, now)
+                for tr in favs:
+                    self._enqueue_cloud("favorite", user_id, tr.key, True, now, None)
+            pls = await self.get_user_playlists(user_id)
+            for pl in pls:
+                self._enqueue_cloud(
+                    "upsert_playlist", pl.share_code, pl.user_id, pl.name, pl.created_at, now
+                )
+                pl_tracks = await self.get_playlist_tracks(pl.id)
+                if pl_tracks:
+                    self._enqueue_cloud("sync_tracks", pl_tracks, now)
+                for idx, tr in enumerate(pl_tracks):
+                    self._enqueue_cloud(
+                        "playlist_track", pl.share_code, tr.key, True, idx, now, None
+                    )
+        return fav_n, pl_n
+
+    def _get_local_admin_stats_sync(self, now: int) -> AdminStats:
+        conn = self._require_conn()
+        day_ago = now - 86400
+        week_ago = now - 7 * 86400
+        month_ago = now - 30 * 86400
+        u = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_users,
+                SUM(CASE WHEN first_seen_at >= ? THEN 1 ELSE 0 END) AS new_24h,
+                SUM(CASE WHEN first_seen_at >= ? THEN 1 ELSE 0 END) AS new_7d,
+                SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS act_24h,
+                SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS act_7d,
+                SUM(CASE WHEN last_seen_at >= ? THEN 1 ELSE 0 END) AS act_30d
+            FROM users
+            """,
+            (day_ago, week_ago, day_ago, week_ago, month_ago),
+        ).fetchone()
+        d = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_dl,
+                SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS dl_24h
+            FROM download_history
+            """,
+            (day_ago,),
+        ).fetchone()
+        cached = int(
+            conn.execute("SELECT COUNT(DISTINCT track_key) FROM audio_cache").fetchone()[0]
+        )
+        favs = int(conn.execute("SELECT COUNT(*) FROM favorites").fetchone()[0])
+        pls = int(conn.execute("SELECT COUNT(*) FROM playlists").fetchone()[0])
+        return AdminStats(
+            total_users=int((u["total_users"] if u else 0) or 0),
+            new_users_24h=int((u["new_24h"] if u else 0) or 0),
+            new_users_7d=int((u["new_7d"] if u else 0) or 0),
+            active_users_24h=int((u["act_24h"] if u else 0) or 0),
+            active_users_7d=int((u["act_7d"] if u else 0) or 0),
+            active_users_30d=int((u["act_30d"] if u else 0) or 0),
+            total_downloads=int((d["total_dl"] if d else 0) or 0),
+            downloads_24h=int((d["dl_24h"] if d else 0) or 0),
+            cached_tracks=cached,
+            favorites_count=favs,
+            playlists_count=pls,
+            db_backend="Локальный SQLite",
+            cloud_connected=False,
+            cloud_latency_ms=None,
+            pending_sync_jobs=self._sync_queue.qsize(),
+        )
+
+    async def get_admin_stats(self) -> AdminStats:
+        now = int(time.time())
+        if self.cloud_db is not None and self._cloud_ready:
+            try:
+                stats = await self.cloud_db.get_admin_stats(now)
+                return replace(stats, pending_sync_jobs=self._sync_queue.qsize())
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Cloud admin stats failed, using local fallback: %s", exc)
+        async with self._lock:
+            return await asyncio.to_thread(self._get_local_admin_stats_sync, now)
 
     def _prune_old_data_sync(self) -> dict[str, int]:
         conn = self._require_conn()
@@ -1744,7 +2611,7 @@ class Storage:
                 conn.execute("SELECT COUNT(*) FROM audio_fx_cache").fetchone()[0]
             ),
             "users_count": int(
-                conn.execute("SELECT COUNT(*) FROM user_settings").fetchone()[0]
+                conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
             ),
             "favorites_count": int(
                 conn.execute("SELECT COUNT(*) FROM favorites").fetchone()[0]
@@ -1752,6 +2619,9 @@ class Storage:
             "playlists_count": int(
                 conn.execute("SELECT COUNT(*) FROM playlists").fetchone()[0]
             ),
+            "cloud_connected": self.is_cloud_connected,
+            "cloud_backend": self.cloud_db.backend_name if self.cloud_db else "local",
+            "pending_sync_jobs": self.pending_sync_jobs,
         }
 
     async def get_health_metrics(self) -> dict[str, Any]:

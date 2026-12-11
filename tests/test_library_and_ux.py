@@ -17,6 +17,7 @@ from src.handlers.delivery import deliver_track
 from src.handlers.inline import on_inline_query
 from src.keyboards import (
     build_add_to_playlist_keyboard,
+    build_admin_keyboard,
     build_audio_action_keyboard,
     build_charts_keyboard,
     build_favorites_keyboard,
@@ -28,8 +29,8 @@ from src.keyboards import (
     build_playlists_keyboard,
     build_quality_settings_keyboard,
     build_search_keyboard,
+    build_settings_keyboard,
     build_stop_batch_keyboard,
-    build_track_quality_keyboard,
 )
 from src.middlewares import PendingInputStore, RateLimitMiddleware
 from src.models import DownloadResult, Playlist, Track, make_track_key
@@ -46,7 +47,7 @@ def _make_settings(db_path: Path) -> Settings:
         webhook_path="/webhook/test",
         host="127.0.0.1",
         port=10000,
-        default_quality=192,
+        default_quality=320,
         max_duration_sec=900,
         max_file_size_mb=48,
         search_limit=24,
@@ -167,7 +168,7 @@ async def test_self_healing_stale_file_id_redownloads(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path / "heal.db")
     track = _track("heal1", "Heal Song", "Artist")
     await storage.save_tracks([track])
-    await storage.save_cached_audio(track.key, 192, "stale_fid_broken", 12345, track=track)
+    await storage.save_cached_audio(track.key, 320, "stale_fid_broken", 12345, track=track)
 
     dl_dir = tmp_path / "dl"
     dl_dir.mkdir()
@@ -216,14 +217,14 @@ async def test_self_healing_stale_file_id_redownloads(tmp_path: Path) -> None:
             bot=bot,
             user_id=77,
             track=track,
-            quality=192,
+            quality=320,
             storage=storage,
             downloader=downloader,
             settings=settings,
         )
         assert ok is True
         assert call_idx == 2
-        assert await storage.get_cached_audio(track.key, 192) == "fresh_fid_ok"
+        assert await storage.get_cached_audio(track.key, 320) == "fresh_fid_ok"
     finally:
         await storage.close()
 
@@ -235,8 +236,8 @@ async def test_inline_empty_query_is_private_per_user(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path / "priv.db")
     t_secret = _track("sec1", "Secret Song", "Private Artist")
     await storage.save_tracks([t_secret])
-    await storage.save_cached_audio(t_secret.key, 192, "fid_secret", 5000, track=t_secret)
-    await storage.record_download(111, t_secret.key, 192)  # User 111 downloaded it
+    await storage.save_cached_audio(t_secret.key, 320, "fid_secret", 5000, track=t_secret)
+    await storage.record_download(111, t_secret.key, 320)  # User 111 downloaded it
 
     # User 222 opens empty inline query -> MUST NOT see User 111's track!
     iq_222 = SimpleNamespace(
@@ -294,28 +295,22 @@ def test_all_new_keyboards_callback_data_under_64_bytes() -> None:
     pl = Playlist(id=99999, share_code="abc12345", user_id=1, name="Мой супер плейлист", track_count=10)
 
     keyboards = [
-        build_main_hub_keyboard(),
+        build_main_hub_keyboard(is_admin=False),
+        build_main_hub_keyboard(is_admin=True),
         build_search_keyboard(
             sid="a1b2c3d4",
             tracks=tracks,
             page=0,
             page_size=6,
             provider="soundcloud",
-            default_quality=192,
+            default_quality=320,
             cached_keys={tracks[0].key},
             filter_mode="remixes",
             allow_batch=True,
             quick_download=True,
         ),
-        build_track_quality_keyboard(
-            track_key=tracks[0].key,
-            default_quality=192,
-            cached_qualities={128, 320},
-            sid="a1b2c3d4",
-            page=1,
-            is_fav=True,
-        ),
-        build_audio_action_keyboard(tracks[0].key, is_fav=True),
+        build_audio_action_keyboard(tracks[0].key, is_fav=True, has_artist=True),
+        build_settings_keyboard(sid="a1b2c3d4", page=1, auto_clean=True, show_track_actions=True),
         build_quality_settings_keyboard(
             320, sid="a1b2c3d4", page=1, auto_clean=True, quick_download=True, show_track_actions=True
         ),
@@ -329,6 +324,7 @@ def test_all_new_keyboards_callback_data_under_64_bytes() -> None:
         build_history_keyboard(tracks, ["Кино", "Beatles"], page=0),
         build_lyrics_keyboard(tracks[0].key, page=0, total_pages=3),
         build_stop_batch_keyboard("deadbeef"),
+        build_admin_keyboard(),
     ]
 
     for kb in keyboards:
