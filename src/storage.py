@@ -235,6 +235,12 @@ class Storage:
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS group_settings (
+                chat_id INTEGER PRIMARY KEY,
+                auto_links INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_audio_cache_created_at
                 ON audio_cache (created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_favorites_user_created
@@ -269,6 +275,11 @@ class Storage:
         self._ensure_column(
             self._conn, "user_settings", "show_track_actions", "INTEGER NOT NULL DEFAULT 1"
         )
+        self._ensure_column(
+            self._conn, "user_settings", "hide_branding", "INTEGER NOT NULL DEFAULT 0"
+        )
+        self._ensure_column(self._conn, "users", "referred_by", "INTEGER")
+        self._ensure_column(self._conn, "users", "source", "TEXT")
 
         self._ensure_column(self._conn, "cleanup_messages", "user_id", "INTEGER NOT NULL DEFAULT 0")
 
@@ -895,6 +906,193 @@ class Storage:
             )
         self._enqueue_cloud("upsert_user", user_id, username, first_name, now)
 
+    def _register_user_attribution_sync(
+        self,
+        user_id: int,
+        referred_by: int | None,
+        source: str | None,
+        username: str | None,
+        first_name: str | None,
+    ) -> tuple[bool, int]:
+        if not user_id:
+            return False, 0
+        conn = self._require_conn()
+        now = int(time.time())
+        clean_ref = referred_by if (referred_by and referred_by != user_id) else None
+        clean_src = (source or "").strip()[:32] or None
+
+        row = conn.execute(
+            "SELECT first_seen_at, referred_by, source FROM users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+
+        credited_referral = False
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO users
+                    (user_id, username, first_name, first_seen_at, last_seen_at,
+                     interactions_count, referred_by, source)
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (user_id, username, first_name, now, now, clean_ref, clean_src),
+            )
+            credited_referral = clean_ref is not None
+        else:
+            existing_ref = row["referred_by"]
+            existing_src = row["source"]
+            first_seen = int(row["first_seen_at"] or 0)
+            is_fresh = (now - first_seen) <= 120
+
+            new_ref = existing_ref
+            if existing_ref is None and clean_ref is not None and is_fresh:
+                new_ref = clean_ref
+                credited_referral = True
+
+            new_src = existing_src or (clean_src if is_fresh else None)
+            if new_ref != existing_ref or new_src != existing_src:
+                conn.execute(
+                    "UPDATE users SET referred_by = ?, source = ? WHERE user_id = ?",
+                    (new_ref, new_src, user_id),
+                )
+        conn.commit()
+
+        ref_total = 0
+        if credited_referral and clean_ref is not None:
+            r_cnt = conn.execute(
+                "SELECT COUNT(*) FROM users WHERE referred_by = ?", (clean_ref,)
+            ).fetchone()
+            ref_total = int(r_cnt[0]) if r_cnt else 0
+        return credited_referral, ref_total
+
+    async def register_user_attribution(
+        self,
+        user_id: int,
+        referred_by: int | None = None,
+        source: str | None = None,
+        username: str | None = None,
+        first_name: str | None = None,
+    ) -> tuple[bool, int]:
+        """Atomically attribute a new user's referral & traffic source (self-referral safe)."""
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._register_user_attribution_sync,
+                user_id,
+                referred_by,
+                source,
+                username,
+                first_name,
+            )
+
+    def _get_user_referrals_count_sync(self, user_id: int) -> int:
+        if not user_id:
+            return 0
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE referred_by = ?", (user_id,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    async def get_user_referrals_count(self, user_id: int) -> int:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_user_referrals_count_sync, user_id)
+
+    def _get_user_display_name_sync(self, user_id: int) -> str:
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT first_name, username FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if not row:
+            return "Друг"
+        if row["first_name"]:
+            return str(row["first_name"]).strip()
+        if row["username"]:
+            return f"@{row['username']}"
+        return "Друг"
+
+    async def get_user_display_name(self, user_id: int) -> str:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_user_display_name_sync, user_id)
+
+    def _get_user_taste_profile_sync(
+        self, user_id: int, limit: int = 30
+    ) -> tuple[dict[str, int], dict[str, int], list[Track]]:
+        """Return (artist_weights, genre_weights, top_tracks) for Taste Match & Blend."""
+        conn = self._require_conn()
+        favs = self._get_favorites_sync(user_id, limit=limit)
+        hist_rows = conn.execute(
+            """
+            SELECT t.*
+            FROM download_history dh
+            JOIN tracks t ON t.key = dh.track_key
+            WHERE dh.user_id = ?
+            ORDER BY dh.created_at DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+        hist = [self._row_to_track(r) for r in hist_rows]
+
+        artists: dict[str, int] = {}
+        genres: dict[str, int] = {}
+        tracks: list[Track] = []
+        seen_keys: set[str] = set()
+
+        for weight, pool in ((3, favs), (1, hist)):
+            for tr in pool:
+                if tr.artist:
+                    art_k = tr.artist.strip()
+                    artists[art_k] = artists.get(art_k, 0) + weight
+                if tr.genre:
+                    gen_k = tr.genre.strip()
+                    genres[gen_k] = genres.get(gen_k, 0) + weight
+                if tr.key not in seen_keys:
+                    seen_keys.add(tr.key)
+                    tracks.append(tr)
+        return artists, genres, tracks[:limit]
+
+    async def get_user_taste_profile(
+        self, user_id: int, limit: int = 30
+    ) -> tuple[dict[str, int], dict[str, int], list[Track]]:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._get_user_taste_profile_sync, user_id, limit
+            )
+
+    def _get_group_auto_links_sync(self, chat_id: int) -> bool:
+        conn = self._require_conn()
+        row = conn.execute(
+            "SELECT auto_links FROM group_settings WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+        if row is None:
+            return True
+        return bool(int(row["auto_links"]))
+
+    async def get_group_auto_links(self, chat_id: int) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_group_auto_links_sync, chat_id)
+
+    def _toggle_group_auto_links_sync(self, chat_id: int) -> bool:
+        conn = self._require_conn()
+        cur = self._get_group_auto_links_sync(chat_id)
+        new_val = not cur
+        conn.execute(
+            """
+            INSERT INTO group_settings (chat_id, auto_links, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET
+                auto_links = excluded.auto_links,
+                updated_at = excluded.updated_at
+            """,
+            (chat_id, 1 if new_val else 0, int(time.time())),
+        )
+        conn.commit()
+        return new_val
+
+    async def toggle_group_auto_links(self, chat_id: int) -> bool:
+        async with self._lock:
+            return await asyncio.to_thread(self._toggle_group_auto_links_sync, chat_id)
+
     # ------------------------------------------------------------------ Tracks
 
     def _save_tracks_sync(self, tracks: list[Track]) -> None:
@@ -1384,7 +1582,7 @@ class Storage:
     ) -> UserSettings:
         conn = self._require_conn()
         row = conn.execute(
-            "SELECT quality, auto_clean, quick_download, show_track_actions FROM user_settings WHERE user_id = ?",
+            "SELECT quality, auto_clean, quick_download, show_track_actions, hide_branding FROM user_settings WHERE user_id = ?",
             (user_id,),
         ).fetchone()
         if not row:
@@ -1396,6 +1594,7 @@ class Storage:
             auto_clean=bool(int(row["auto_clean"])) if row["auto_clean"] is not None else True,
             quick_download=True,
             show_track_actions=bool(int(row["show_track_actions"])) if row["show_track_actions"] is not None else True,
+            hide_branding=bool(int(row["hide_branding"])) if row["hide_branding"] is not None else False,
         )
 
     async def get_user_settings(
@@ -1570,6 +1769,36 @@ class Storage:
             "user_settings", user_id, cfg.auto_clean, cfg.show_track_actions, int(time.time())
         )
         return cfg.show_track_actions
+
+    def _toggle_hide_branding_sync(
+        self, user_id: int, default_quality: int = TARGET_QUALITY
+    ) -> UserSettings:
+        conn = self._require_conn()
+        current = self._get_user_settings_sync(user_id, default_quality).hide_branding
+        new_val = not current
+        now = int(time.time())
+        conn.execute(
+            """
+            INSERT INTO user_settings (user_id, quality, hide_branding, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                hide_branding = excluded.hide_branding,
+                updated_at = excluded.updated_at
+            """,
+            (user_id, default_quality, 1 if new_val else 0, now),
+        )
+        conn.commit()
+        return self._get_user_settings_sync(user_id, default_quality)
+
+    async def toggle_hide_branding(
+        self, user_id: int, default_quality: int = TARGET_QUALITY
+    ) -> bool:
+        async with self._lock:
+            cfg = await asyncio.to_thread(
+                self._toggle_hide_branding_sync, user_id, default_quality
+            )
+        self._settings_cache.set(user_id, cfg)
+        return cfg.hide_branding
 
     # ------------------------------------------------------------ Cleanup messages
 
@@ -1887,6 +2116,113 @@ class Storage:
             self._enqueue_cloud("delete_playlist", share_code, user_id)
             return True
         return False
+
+    def _rename_playlist_sync(
+        self, playlist_id: int, user_id: int, new_name: str
+    ) -> tuple[Playlist | None, int]:
+        conn = self._require_conn()
+        clean_name = " ".join(new_name.strip().split())[:48]
+        if not clean_name:
+            return None, 0
+        now = int(time.time())
+        cur = conn.execute(
+            "UPDATE playlists SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (clean_name, now, playlist_id, user_id),
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            return None, 0
+        return self._get_playlist_by_id_sync(playlist_id), now
+
+    async def rename_playlist(
+        self, playlist_id: int, user_id: int, new_name: str
+    ) -> Playlist | None:
+        async with self._lock:
+            pl, now = await asyncio.to_thread(
+                self._rename_playlist_sync, playlist_id, user_id, new_name
+            )
+        if pl is not None:
+            self._enqueue_cloud(
+                "upsert_playlist", pl.share_code, pl.user_id, pl.name, pl.created_at, now
+            )
+        return pl
+
+    def _create_playlist_with_tracks_sync(
+        self, user_id: int, name: str, track_keys: list[str]
+    ) -> Playlist:
+        pl = self._create_playlist_sync(user_id, name)
+        conn = self._require_conn()
+        now = int(time.time())
+        unique_keys: list[str] = []
+        seen: set[str] = set()
+        for k in track_keys[:100]:
+            if k and k not in seen:
+                seen.add(k)
+                unique_keys.append(k)
+        if unique_keys:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_key, position, added_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(pl.id, tk, idx, now) for idx, tk in enumerate(unique_keys)],
+            )
+            conn.commit()
+        return Playlist(
+            id=pl.id,
+            share_code=pl.share_code,
+            user_id=pl.user_id,
+            name=pl.name,
+            track_count=len(unique_keys),
+            created_at=pl.created_at,
+        )
+
+    async def create_playlist_with_tracks(
+        self, user_id: int, name: str, track_keys: list[str]
+    ) -> Playlist:
+        now = int(time.time())
+        async with self._lock:
+            pl = await asyncio.to_thread(
+                self._create_playlist_with_tracks_sync, user_id, name, track_keys
+            )
+        self._enqueue_cloud(
+            "upsert_playlist", pl.share_code, pl.user_id, pl.name, pl.created_at, now
+        )
+        tracks = await self.get_playlist_tracks(pl.id)
+        if tracks:
+            self._enqueue_cloud("sync_tracks", tracks, now)
+            for idx, tr in enumerate(tracks):
+                self._enqueue_cloud(
+                    "playlist_track", pl.share_code, tr.key, True, idx, now, None
+                )
+        return pl
+
+    def _get_user_playlists_tracks_sample_sync(
+        self, user_id: int, limit: int = 20
+    ) -> list[Track]:
+        conn = self._require_conn()
+        rows = conn.execute(
+            """
+            SELECT t.*
+            FROM playlist_tracks pt
+            JOIN playlists p ON p.id = pt.playlist_id
+            JOIN tracks t ON t.key = pt.track_key
+            WHERE p.user_id = ?
+            GROUP BY t.key
+            ORDER BY MAX(pt.added_at) DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+        return [self._row_to_track(r) for r in rows]
+
+    async def get_user_playlists_tracks_sample(
+        self, user_id: int, limit: int = 20
+    ) -> list[Track]:
+        async with self._lock:
+            return await asyncio.to_thread(
+                self._get_user_playlists_tracks_sample_sync, user_id, limit
+            )
 
     def _get_user_playlists_sync(self, user_id: int) -> list[Playlist]:
         conn = self._require_conn()
@@ -2325,6 +2661,51 @@ class Storage:
             """,
             (user_id,),
         ).fetchall()
+        dur_row = conn.execute(
+            """
+            SELECT COALESCE(SUM(t.duration), 0) AS total_dur
+            FROM download_history dh
+            JOIN tracks t ON t.key = dh.track_key
+            WHERE dh.user_id = ? AND t.duration > 0
+            """,
+            (user_id,),
+        ).fetchone()
+        top_tracks_rows = conn.execute(
+            """
+            SELECT t.artist, t.title, COUNT(*) AS cnt
+            FROM download_history dh
+            JOIN tracks t ON t.key = dh.track_key
+            WHERE dh.user_id = ?
+            GROUP BY dh.track_key
+            ORDER BY cnt DESC, MAX(dh.created_at) DESC
+            LIMIT 5
+            """,
+            (user_id,),
+        ).fetchall()
+        genre_row = conn.execute(
+            """
+            SELECT t.genre, COUNT(*) AS cnt
+            FROM download_history dh
+            JOIN tracks t ON t.key = dh.track_key
+            WHERE dh.user_id = ? AND t.genre IS NOT NULL AND TRIM(t.genre) != ''
+            GROUP BY LOWER(t.genre)
+            ORDER BY cnt DESC
+            LIMIT 1
+            """,
+            (user_id,),
+        ).fetchone()
+        top_tracks = tuple(
+            (
+                f"{r['artist']} — {r['title']}"
+                if r["artist"] and str(r["artist"]).lower() not in str(r["title"]).lower()
+                else str(r["title"]),
+                int(r["cnt"]),
+            )
+            for r in top_tracks_rows
+        )
+        ref_row = conn.execute(
+            "SELECT COUNT(*) AS c FROM users WHERE referred_by = ?", (user_id,)
+        ).fetchone()
         return UserStats(
             total_downloads=int(dl_row["total"]) if dl_row else 0,
             unique_tracks=int(dl_row["uniq"]) if dl_row else 0,
@@ -2332,6 +2713,10 @@ class Storage:
             playlists_count=int(pl_row["c"]) if pl_row else 0,
             top_artists=tuple((str(r["artist"]), int(r["cnt"])) for r in top_artists_rows),
             total_cached_tracks=int(cache_row["c"]) if cache_row else 0,
+            total_duration_sec=int(dur_row["total_dur"]) if dur_row else 0,
+            top_tracks=top_tracks,
+            top_genre=str(genre_row["genre"]).strip() if genre_row and genre_row["genre"] else None,
+            referrals_count=int(ref_row["c"]) if ref_row else 0,
         )
 
     async def get_user_stats(self, user_id: int) -> UserStats:
@@ -2568,6 +2953,108 @@ class Storage:
                 LOGGER.warning("Cloud admin stats failed, using local fallback: %s", exc)
         async with self._lock:
             return await asyncio.to_thread(self._get_local_admin_stats_sync, now)
+
+    def _get_admin_top_tracks_sync(
+        self, hours: int = 168, limit: int = 10
+    ) -> list[tuple[Track, int]]:
+        conn = self._require_conn()
+        cutoff = int(time.time()) - max(1, hours) * 3600
+        rows = conn.execute(
+            """
+            SELECT t.*, COUNT(*) AS dl_cnt
+            FROM download_history dh
+            JOIN tracks t ON t.key = dh.track_key
+            WHERE dh.created_at >= ?
+            GROUP BY dh.track_key
+            ORDER BY dl_cnt DESC
+            LIMIT ?
+            """,
+            (cutoff, limit),
+        ).fetchall()
+        return [(self._row_to_track(r), int(r["dl_cnt"])) for r in rows]
+
+    async def get_admin_top_tracks(
+        self, hours: int = 168, limit: int = 10
+    ) -> list[tuple[Track, int]]:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_admin_top_tracks_sync, hours, limit)
+
+    def _get_admin_top_queries_sync(
+        self, hours: int = 168, limit: int = 8
+    ) -> list[tuple[str, int]]:
+        conn = self._require_conn()
+        cutoff = int(time.time()) - max(1, hours) * 3600
+        rows = conn.execute(
+            """
+            SELECT query, COUNT(*) AS cnt
+            FROM search_history
+            WHERE created_at >= ?
+            GROUP BY LOWER(query)
+            ORDER BY cnt DESC
+            LIMIT ?
+            """,
+            (cutoff, limit),
+        ).fetchall()
+        return [(str(r["query"]), int(r["cnt"])) for r in rows]
+
+    async def get_admin_top_queries(
+        self, hours: int = 168, limit: int = 8
+    ) -> list[tuple[str, int]]:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_admin_top_queries_sync, hours, limit)
+
+    def _get_all_user_ids_sync(self) -> list[int]:
+        conn = self._require_conn()
+        rows = conn.execute("SELECT user_id FROM users ORDER BY last_seen_at DESC").fetchall()
+        return [int(r["user_id"]) for r in rows if int(r["user_id"]) > 0]
+
+    async def get_all_user_ids(self) -> list[int]:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_all_user_ids_sync)
+
+    def _get_admin_growth_analytics_sync(
+        self, days: int = 30
+    ) -> tuple[list[tuple[str, int]], list[tuple[str, int]], int]:
+        """Return (traffic_sources, top_referrers, total_referrals)."""
+        conn = self._require_conn()
+        cutoff = int(time.time()) - max(1, days) * 86400
+        src_rows = conn.execute(
+            """
+            SELECT COALESCE(NULLIF(TRIM(source), ''), 'direct') AS src, COUNT(*) AS cnt
+            FROM users
+            WHERE first_seen_at >= ?
+            GROUP BY src
+            ORDER BY cnt DESC
+            """,
+            (cutoff,),
+        ).fetchall()
+        top_ref_rows = conn.execute(
+            """
+            SELECT u.referred_by,
+                   COALESCE(ref.first_name, ref.username, CAST(u.referred_by AS TEXT)) AS name,
+                   COUNT(*) AS cnt
+            FROM users u
+            LEFT JOIN users ref ON ref.user_id = u.referred_by
+            WHERE u.referred_by IS NOT NULL
+            GROUP BY u.referred_by
+            ORDER BY cnt DESC
+            LIMIT 8
+            """
+        ).fetchall()
+        total_refs_row = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE referred_by IS NOT NULL"
+        ).fetchone()
+        return (
+            [(str(r["src"]), int(r["cnt"])) for r in src_rows],
+            [(str(r["name"]), int(r["cnt"])) for r in top_ref_rows],
+            int(total_refs_row[0]) if total_refs_row else 0,
+        )
+
+    async def get_admin_growth_analytics(
+        self, days: int = 30
+    ) -> tuple[list[tuple[str, int]], list[tuple[str, int]], int]:
+        async with self._lock:
+            return await asyncio.to_thread(self._get_admin_growth_analytics_sync, days)
 
     def _prune_old_data_sync(self) -> dict[str, int]:
         conn = self._require_conn()

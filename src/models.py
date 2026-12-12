@@ -36,10 +36,37 @@ FX_PRESETS: dict[str, tuple[str, str]] = {
     "nightcore": ("⚡ Ускорить", "Sped Up"),
     "bass": ("🔊 Усилить бас", "Bass Boost"),
     "8d": ("🎧 8D звук", "8D звук"),
-    "voice": ("🎤 В голосовое", "Голосовое"),
+    "vocal_remove": ("🎤 Минусовка", "Минусовка"),
+    "concert": ("🏟 Концерт", "Концертный зал"),
+    "lofi": ("📻 Lo-Fi", "Lo-Fi Винил"),
+    "car": ("🚗 В машину", "В машину"),
+    "voice": ("💬 В голосовое", "Голосовое"),
+    "circle": ("🔵 В кружочек", "Видеокружочек"),
     "trim30": ("✂️ Рингтон 0:00–0:30", "Рингтон 0:00–0:30"),
     "trimmid": ("✂️ Рингтон (середина)", "Рингтон (середина)"),
 }
+
+MOOD_MIXES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("drive", "🚗 В машину", ("night drive phonk", "car bass music", "deep house drive")),
+    ("workout", "🏋️ Тренировка", ("workout gym phonk", "motivation rap hits", "high energy electronic")),
+    ("chill", "🌙 Ночной чилл", ("lofi chill beats", "night ambient chill", "late night rnb")),
+    ("party", "🔥 Вечеринка", ("club dance hits", "party remix hits", "house dance 2026")),
+    ("focus", "💻 Фокус", ("synthwave instrumental", "study focus beats", "ambient instrumental")),
+    ("sad", "💔 Лирика", ("sad indie acoustic", "melancholic piano pop", "лирика грустные песни")),
+)
+
+MOOD_MIX_MAP: dict[str, tuple[str, tuple[str, ...]]] = {
+    slug: (label, queries) for slug, label, queries in MOOD_MIXES
+}
+
+WAVE_MODES: tuple[tuple[str, str], ...] = (
+    ("taste", "🌊 По вкусу"),
+    ("discover", "🆕 Открытия"),
+    ("energy", "🔥 Бодрее"),
+    ("chill", "🌙 Спокойнее"),
+)
+
+WAVE_MODE_KEYS: frozenset[str] = frozenset(k for k, _ in WAVE_MODES)
 
 _FP_NOISE_RE = re.compile(
     r"[\(\[](?:official\s*(?:audio|video|music\s*video|lyric\s*video)?|lyrics?|hd|4k|audio|visualizer)[\)\]]",
@@ -171,6 +198,7 @@ class UserSettings:
     auto_clean: bool = True
     quick_download: bool = True
     show_track_actions: bool = True
+    hide_branding: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +239,10 @@ class UserStats:
     playlists_count: int = 0
     top_artists: tuple[tuple[str, int], ...] = field(default_factory=tuple)
     total_cached_tracks: int = 0
+    total_duration_sec: int = 0
+    top_tracks: tuple[tuple[str, int], ...] = field(default_factory=tuple)
+    top_genre: str | None = None
+    referrals_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,3 +262,4 @@ class AdminStats:
     cloud_connected: bool = False
     cloud_latency_ms: int | None = None
     pending_sync_jobs: int = 0
+    referrals_total: int = 0

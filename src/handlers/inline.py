@@ -111,6 +111,45 @@ async def on_inline_query(
         await inline_query.answer(results=results[:20], cache_time=20, is_personal=False)
         return
 
+    # 3b. Shortcut: '@bot pl' -> user's saved playlist tracks
+    if q_lower in {"pl", "playlist", "playlists", "плейлист", "плейлисты"}:
+        pl_tracks = await storage.get_user_playlists_tracks_sample(user_id, limit=20)
+        cached_map = await storage.get_any_cached_audio_batch(pl_tracks, TARGET_QUALITY)
+        results = []
+        for track in pl_tracks:
+            hit = cached_map.get(track.key)
+            if hit:
+                fid, q = hit
+                results.append(
+                    InlineQueryResultCachedAudio(
+                        id=f"c_{track.key}_{q}",
+                        audio_file_id=fid,
+                    )
+                )
+        await inline_query.answer(results=results[:20], cache_time=10, is_personal=True)
+        return
+
+    # 3c. Shortcut: '@bot wave' -> personalized discovery mix
+    if q_lower in {"wave", "волна", "моя волна"}:
+        try:
+            wave_tracks = await music_service.build_my_wave(user_id, limit=15)
+        except Exception:  # noqa: BLE001
+            wave_tracks = []
+        cached_map = await storage.get_any_cached_audio_batch(wave_tracks, TARGET_QUALITY)
+        results = []
+        for track in wave_tracks:
+            hit = cached_map.get(track.key)
+            if hit:
+                fid, q = hit
+                results.append(
+                    InlineQueryResultCachedAudio(
+                        id=f"c_{track.key}_{q}",
+                        audio_file_id=fid,
+                    )
+                )
+        await inline_query.answer(results=results[:20], cache_time=15, is_personal=True)
+        return
+
     # 4. Fast search
     try:
         search_res = await music_service.search_rich(query, limit=15)
@@ -157,7 +196,7 @@ async def on_inline_query(
                 )
             )
         else:
-            deep_link = f"https://t.me/{bot_username}?start=dl_{track.key}"
+            deep_link = f"https://t.me/{bot_username}?start=dl_{track.key}_r{user_id}"
             reply_markup = (
                 InlineKeyboardMarkup(
                     inline_keyboard=[
@@ -200,6 +239,7 @@ async def on_chosen_inline_result(
     downloader: Downloader,
     settings: Settings,
     music_service: MusicService | None = None,
+    bot_username: str | None = None,
 ) -> None:
     """When CACHE_CHAT_ID is set, silently upload uncached track & swap message into audio."""
     if not settings.cache_chat_id or not chosen.inline_message_id:
@@ -265,6 +305,21 @@ async def on_chosen_inline_result(
                         )
 
         if file_id:
+            clean_bot = (bot_username or "").strip().lstrip("@")
+            cta_kb = (
+                InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text="🔎 Найти трек",
+                                url=f"https://t.me/{clean_bot}?start=inl",
+                            )
+                        ]
+                    ]
+                )
+                if clean_bot
+                else None
+            )
             await bot.edit_message_media(
                 inline_message_id=chosen.inline_message_id,
                 media=InputMediaAudio(
@@ -272,7 +327,9 @@ async def on_chosen_inline_result(
                     title=track.title,
                     performer=track.artist,
                     duration=track.duration or None,
+                    caption=f"🎧 @{clean_bot}" if (settings.audio_caption_branding and clean_bot) else None,
                 ),
+                reply_markup=cta_kb,
             )
             await storage.record_download(user_id, track.key, quality)
     except Exception as exc:  # noqa: BLE001

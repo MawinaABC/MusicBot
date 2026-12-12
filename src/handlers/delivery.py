@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import random
 import secrets
 import shutil
 import time
@@ -89,9 +90,15 @@ def _format_audio_caption(
     codec: str = "",
     actual_bitrate: int = 0,
     fallback_note: str | None = None,
+    *,
+    bot_username: str | None = None,
+    show_branding: bool = False,
 ) -> str | None:
-    """Keep Telegram's audio player sleek and clean (no quality/bitrate/codec clutter)."""
+    """Keep Telegram's audio player sleek; add compact @bot attribution when branding is enabled."""
     _ = (track, quality, codec, actual_bitrate, fallback_note)
+    clean_user = (bot_username or "").strip().lstrip("@")
+    if show_branding and clean_user:
+        return f"🎧 @{clean_user}"
     return None
 
 
@@ -110,6 +117,7 @@ async def deliver_track(
     run_auto_clean: bool = True,
     show_status: bool = True,
     prefetched_result: DownloadResult | None = None,
+    bot_username: str | None = None,
 ) -> bool:
     """Deliver a track at maximum available quality (cache hit OR parallel fast download).
 
@@ -123,9 +131,21 @@ async def deliver_track(
         storage.get_user_settings(user_id, canonical_q),
         storage.is_favorite(user_id, track.key) if user_id else asyncio.sleep(0, result=False),
     )
+    show_branding = bool(
+        settings.audio_caption_branding
+        and bot_username
+        and not user_cfg.hide_branding
+    )
+    audio_caption = _format_audio_caption(
+        track, bot_username=bot_username, show_branding=show_branding
+    )
+    chat_type = getattr(message.chat, "type", "private")
     action_markup = (
         build_audio_action_keyboard(
-            track.key, is_fav=bool(is_fav), has_artist=bool(track.artist)
+            track.key,
+            is_fav=bool(is_fav),
+            has_artist=bool(track.artist),
+            bot_username=bot_username if chat_type in {"group", "supergroup"} else None,
         )
         if user_cfg.show_track_actions
         else None
@@ -138,7 +158,7 @@ async def deliver_track(
                 title=track.title,
                 performer=track.artist,
                 duration=track.duration or None,
-                caption=_format_audio_caption(track),
+                caption=audio_caption,
                 reply_markup=action_markup,
             )
             return True
@@ -249,21 +269,21 @@ async def deliver_track(
                 if result.thumbnail_bytes
                 else None
             )
-            caption = _format_audio_caption(track)
+            caption = audio_caption
 
-            if result.audio_bytes is not None:
-                sent = await message.answer_audio(
-                    audio=BufferedInputFile(result.audio_bytes, filename=result.filename),
-                    title=track.title,
-                    performer=track.artist,
-                    duration=result.duration or None,
-                    thumbnail=thumb,
-                    caption=caption,
-                    reply_markup=action_markup,
-                )
-            else:
+            async def _send_fresh_audio() -> Message:
+                if result.audio_bytes is not None:
+                    return await message.answer_audio(
+                        audio=BufferedInputFile(result.audio_bytes, filename=result.filename),
+                        title=track.title,
+                        performer=track.artist,
+                        duration=result.duration or None,
+                        thumbnail=thumb,
+                        caption=caption,
+                        reply_markup=action_markup,
+                    )
                 assert result.file_path is not None
-                sent = await message.answer_audio(
+                return await message.answer_audio(
                     audio=FSInputFile(result.file_path, filename=result.filename),
                     title=track.title,
                     performer=track.artist,
@@ -272,6 +292,12 @@ async def deliver_track(
                     caption=caption,
                     reply_markup=action_markup,
                 )
+
+            try:
+                sent = await _send_fresh_audio()
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                sent = await _send_fresh_audio()
 
             post_tasks = []
             if sent.audio:
@@ -355,9 +381,18 @@ async def deliver_batch(
     downloader: Downloader,
     settings: Settings,
     music_service: MusicService | None = None,
+    shuffle: bool = False,
+    bot_username: str | None = None,
 ) -> None:
-    """Deliver up to settings.max_batch_tracks with lookahead=1 pipelining & Stop button."""
-    batch = tracks[: settings.max_batch_tracks]
+    """Deliver up to effective batch limit (30 for 1+ referrals) with pipelining & Stop button."""
+    pool = list(tracks)
+    if shuffle and len(pool) > 1:
+        random.shuffle(pool)
+    ref_count = await storage.get_user_referrals_count(user_id) if user_id else 0
+    effective_limit = (
+        max(settings.max_batch_tracks, 30) if ref_count >= 1 else settings.max_batch_tracks
+    )
+    batch = pool[:effective_limit]
     if not batch:
         return
 
@@ -433,6 +468,7 @@ async def deliver_batch(
                     run_auto_clean=False,
                     show_status=False,
                     prefetched_result=prefetched,
+                    bot_username=bot_username,
                 )
                 if ok:
                     sent_count += 1
@@ -440,7 +476,30 @@ async def deliver_batch(
                     failed_count += 1
             except TelegramRetryAfter as exc:
                 await asyncio.sleep(min(float(exc.retry_after) + 1.0, 15.0))
-                failed_count += 1
+                if not cancel_ev.is_set():
+                    try:
+                        retry_ok = await deliver_track(
+                            message=message,
+                            bot=bot,
+                            user_id=user_id,
+                            track=track,
+                            quality=TARGET_QUALITY,
+                            storage=storage,
+                            downloader=downloader,
+                            settings=settings,
+                            music_service=music_service,
+                            run_auto_clean=False,
+                            show_status=False,
+                            bot_username=bot_username,
+                        )
+                        if retry_ok:
+                            sent_count += 1
+                        else:
+                            failed_count += 1
+                    except Exception:  # noqa: BLE001
+                        failed_count += 1
+                else:
+                    failed_count += 1
             except Exception:  # noqa: BLE001
                 failed_count += 1
 

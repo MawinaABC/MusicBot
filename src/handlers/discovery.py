@@ -1,4 +1,4 @@
-"""Discovery handlers: Live Charts, My Wave, Track Radio (Similar), Artist Catalog, and Lyrics."""
+"""Discovery handlers: Live Charts, Moods Radio, My Wave 2.0, Track Radio, Artist Catalog & Smart Lyrics."""
 
 from __future__ import annotations
 
@@ -11,20 +11,41 @@ from aiogram.filters import Command, CommandObject
 from aiogram.types import CallbackQuery, Message
 
 from src.config import Settings
-from src.handlers.search import _format_search_header, run_search_and_reply
+from src.downloader import Downloader
+from src.handlers.search import (
+    _format_search_header,
+    _prefetch_top_thumbnails,
+    run_search_and_reply,
+)
 from src.keyboards import (
     build_charts_keyboard,
     build_lyrics_keyboard,
+    build_moods_keyboard,
     build_search_keyboard,
 )
-from src.lyrics import LyricsService
-from src.models import CHART_GENRE_MAP, TARGET_QUALITY
+from src.lyrics import LyricsService, format_synced_lyrics
+from src.middlewares import PendingInputStore
+from src.models import CHART_GENRE_MAP, TARGET_QUALITY, WAVE_MODE_KEYS, WAVE_MODES
 from src.music_service import MusicService
 from src.storage import Storage
 
 LOGGER = logging.getLogger(__name__)
 
 router = Router(name="discovery")
+
+
+def _is_waiting_lyrics_query(
+    message: Message, pending_inputs: PendingInputStore | None = None
+) -> bool:
+    if (
+        not message.from_user
+        or not message.text
+        or message.text.startswith("/")
+        or pending_inputs is None
+    ):
+        return False
+    act = pending_inputs.peek(message.from_user.id)
+    return act is not None and act.kind == "lyrics_search"
 
 
 def _paginate_lyrics_text(plain: str, chunk_size: int = 3400) -> list[str]:
@@ -61,10 +82,13 @@ async def _render_charts(
     genre_slug: str = "all",
     page: int = 0,
     edit: bool = False,
+    downloader: Downloader | None = None,
 ) -> Message | None:
     tracks = await music_service.get_charts(
         kind=kind, genre_slug=genre_slug, limit=settings.search_limit
     )
+    start = page * settings.page_size
+    _prefetch_top_thumbnails(downloader, tracks[start : start + settings.page_size])
 
     kind_title = {
         "top": "🔥 Популярное сейчас",
@@ -104,6 +128,7 @@ async def cmd_charts(
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
     user_id = message.from_user.id if message.from_user else 0
     loading = await message.answer("🔥 Загружаю актуальные чарты...")
@@ -120,6 +145,7 @@ async def cmd_charts(
         genre_slug="all",
         page=0,
         edit=True,
+        downloader=downloader,
     )
 
 
@@ -129,6 +155,7 @@ async def cb_hub_charts(
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
     if not callback.message:
         await callback.answer()
@@ -144,6 +171,7 @@ async def cb_hub_charts(
         genre_slug="all",
         page=0,
         edit=True,
+        downloader=downloader,
     )
 
 
@@ -153,6 +181,7 @@ async def cb_charts_nav(
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
     if not callback.message or not callback.data:
         await callback.answer()
@@ -173,10 +202,11 @@ async def cb_charts_nav(
         genre_slug=genre_slug,
         page=page,
         edit=True,
+        downloader=downloader,
     )
 
 
-# ------------------------------------------------------------ My Wave (/wave)
+# ------------------------------------------------------------ Shared Collection Renderer
 
 
 async def _open_track_collection_session(
@@ -188,6 +218,9 @@ async def _open_track_collection_session(
     settings: Settings,
     *,
     edit: bool = False,
+    wave_mode: str | None = None,
+    mood_slug: str | None = None,
+    downloader: Downloader | None = None,
 ) -> Message | None:
     if not tracks:
         msg = "😔 Не удалось подобрать треки. Попробуйте позже."
@@ -199,6 +232,7 @@ async def _open_track_collection_session(
             return target
         return await target.answer(msg)
 
+    _prefetch_top_thumbnails(downloader, tracks)
     user_cfg = await storage.get_user_settings(user_id, TARGET_QUALITY)
     sid = await storage.create_search_session(
         user_id=user_id,
@@ -224,6 +258,8 @@ async def _open_track_collection_session(
         auto_clean=user_cfg.auto_clean,
         show_filters=False,
         allow_batch=True,
+        wave_mode=wave_mode,
+        mood_slug=mood_slug,
     )
     if edit:
         try:
@@ -234,21 +270,104 @@ async def _open_track_collection_session(
     return await target.answer(text, reply_markup=kb)
 
 
+# ------------------------------------------------------------ Moods & Vibes (/mood)
+
+
+@router.message(Command("mood", "moods"))
+async def cmd_moods(message: Message, storage: Storage) -> None:
+    user_id = message.from_user.id if message.from_user else 0
+    sent = await message.answer(
+        "🎭 <b>Музыка под настроение</b>\n\nВыберите атмосферу — соберу свежую подборку:",
+        reply_markup=build_moods_keyboard(),
+    )
+    await storage.track_cleanup_messages(
+        message.chat.id, [message.message_id, sent.message_id], user_id=user_id
+    )
+
+
+@router.callback_query(F.data == "hub:mood")
+async def cb_hub_moods(callback: CallbackQuery) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    try:
+        await callback.message.edit_text(
+            "🎭 <b>Музыка под настроение</b>\n\nВыберите атмосферу — соберу свежую подборку:",
+            reply_markup=build_moods_keyboard(),
+        )
+    except TelegramBadRequest:
+        pass
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("mood:"))
+async def cb_select_mood(
+    callback: CallbackQuery,
+    music_service: MusicService,
+    storage: Storage,
+    settings: Settings,
+    downloader: Downloader | None = None,
+) -> None:
+    if not callback.message or not callback.data:
+        await callback.answer()
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer()
+        return
+    action, mood_slug = parts[1], parts[2]
+    refresh = action == "ref"
+    await callback.answer("🎭 Собираю микс...")
+    label, tracks = await music_service.build_mood_mix(
+        mood_slug, limit=settings.search_limit, refresh=refresh
+    )
+    await _open_track_collection_session(
+        callback.message,
+        callback.from_user.id,
+        f"🎭 Настроение: {label}",
+        tracks,
+        storage,
+        settings,
+        edit=True,
+        mood_slug=mood_slug,
+        downloader=downloader,
+    )
+
+
+# ------------------------------------------------------------ My Wave 2.0 (/wave)
+
+
+def _wave_title(mode: str) -> str:
+    label = dict(WAVE_MODES).get(mode, "🌊 По вкусу")
+    return f"🌊 Моя Волна · {label}"
+
+
 @router.message(Command("wave"))
 async def cmd_my_wave(
     message: Message,
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
     user_id = message.from_user.id if message.from_user else 0
     status = await message.answer("🌊 Собираю «Мою Волну» по вашему вкусу...")
     await storage.track_cleanup_messages(
         message.chat.id, [message.message_id, status.message_id], user_id=user_id
     )
-    tracks = await music_service.build_my_wave(user_id, limit=settings.search_limit)
+    tracks = await music_service.build_my_wave(
+        user_id, limit=settings.search_limit, mode="taste"
+    )
     await _open_track_collection_session(
-        status, user_id, "🌊 Моя Волна · Персональный микс", tracks, storage, settings, edit=True
+        status,
+        user_id,
+        _wave_title("taste"),
+        tracks,
+        storage,
+        settings,
+        edit=True,
+        wave_mode="taste",
+        downloader=downloader,
     )
 
 
@@ -258,22 +377,56 @@ async def cb_hub_wave(
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
     if not callback.message:
         await callback.answer()
         return
     await callback.answer("🌊 Настраиваю Мою Волну...")
     tracks = await music_service.build_my_wave(
-        callback.from_user.id, limit=settings.search_limit
+        callback.from_user.id, limit=settings.search_limit, mode="taste"
     )
     await _open_track_collection_session(
         callback.message,
         callback.from_user.id,
-        "🌊 Моя Волна · Персональный микс",
+        _wave_title("taste"),
         tracks,
         storage,
         settings,
         edit=True,
+        wave_mode="taste",
+        downloader=downloader,
+    )
+
+
+@router.callback_query(F.data.startswith("wav:"))
+async def cb_wave_mode(
+    callback: CallbackQuery,
+    music_service: MusicService,
+    storage: Storage,
+    settings: Settings,
+    downloader: Downloader | None = None,
+) -> None:
+    if not callback.message or not callback.data:
+        await callback.answer()
+        return
+    mode = callback.data.split(":", 1)[1]
+    if mode not in WAVE_MODE_KEYS:
+        mode = "taste"
+    await callback.answer("🌊 Обновляю волну...")
+    tracks = await music_service.build_my_wave(
+        callback.from_user.id, limit=settings.search_limit, mode=mode
+    )
+    await _open_track_collection_session(
+        callback.message,
+        callback.from_user.id,
+        _wave_title(mode),
+        tracks,
+        storage,
+        settings,
+        edit=True,
+        wave_mode=mode,
+        downloader=downloader,
     )
 
 
@@ -286,6 +439,7 @@ async def cb_similar_tracks(
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
     if not callback.message or not callback.data:
         await callback.answer()
@@ -311,6 +465,7 @@ async def cb_similar_tracks(
         storage,
         settings,
         edit=True,
+        downloader=downloader,
     )
 
 
@@ -320,6 +475,7 @@ async def cb_artist_tracks(
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
     if not callback.message or not callback.data:
         await callback.answer()
@@ -347,6 +503,7 @@ async def cb_artist_tracks(
         storage,
         settings,
         edit=True,
+        downloader=downloader,
     )
 
 
@@ -361,14 +518,30 @@ async def _render_lyrics_page(
     plain_lyrics: str,
     page: int = 0,
     edit: bool = False,
+    synced_lyrics: str | None = None,
+    synced_mode: bool = False,
 ) -> Message | None:
-    pages = _paginate_lyrics_text(plain_lyrics)
+    has_synced = bool(synced_lyrics)
+    use_synced = synced_mode and has_synced and synced_lyrics is not None
+    text_body = format_synced_lyrics(synced_lyrics) if use_synced else plain_lyrics
+    if not text_body:
+        text_body = plain_lyrics
+        use_synced = False
+
+    pages = _paginate_lyrics_text(text_body)
     safe_page = max(0, min(page, len(pages) - 1))
-    header = f"📝 <b>{html.escape(artist)} — {html.escape(title)}</b>"
+    mode_tag = " · ⏱ Таймкоды" if use_synced else ""
+    header = f"📝 <b>{html.escape(artist)} — {html.escape(title)}</b>{mode_tag}"
     if len(pages) > 1:
         header += f" <i>(стр. {safe_page + 1}/{len(pages)})</i>"
     body = f"{header}\n\n{html.escape(pages[safe_page])}"
-    kb = build_lyrics_keyboard(track_key, safe_page, len(pages))
+    kb = build_lyrics_keyboard(
+        track_key,
+        safe_page,
+        len(pages),
+        has_synced=has_synced,
+        synced_mode=use_synced,
+    )
     if edit:
         try:
             await target.edit_text(body, reply_markup=kb)
@@ -376,6 +549,27 @@ async def _render_lyrics_page(
             pass
         return target
     return await target.answer(body, reply_markup=kb)
+
+
+@router.callback_query(F.data == "lyr:ask")
+async def cb_lyrics_ask(
+    callback: CallbackQuery,
+    storage: Storage,
+    pending_inputs: PendingInputStore,
+) -> None:
+    if not callback.message:
+        await callback.answer()
+        return
+    pending_inputs.set(callback.from_user.id, "lyrics_search")
+    sent = await callback.message.answer(
+        "📝 <b>Поиск песни по словам</b>\n\n"
+        "Напишите строчку из песни, которую помните — я найду её название и варианты для скачивания.\n"
+        "<i>Для отмены отправьте /cancel.</i>"
+    )
+    await storage.track_cleanup_messages(
+        callback.message.chat.id, [sent.message_id], user_id=callback.from_user.id
+    )
+    await callback.answer()
 
 
 @router.callback_query(F.data == "lyr:hint")
@@ -396,10 +590,11 @@ async def cb_lyrics_paginate(
         await callback.answer()
         return
     parts = callback.data.split(":")
-    if len(parts) != 4 or not parts[3].isdigit():
+    if len(parts) not in (4, 5) or not parts[3].isdigit():
         await callback.answer()
         return
     track_key, page = parts[2], int(parts[3])
+    synced_mode = len(parts) == 5 and parts[4] == "1"
     track = await storage.get_track(track_key)
     if not track:
         await callback.answer("Трек не найден.", show_alert=True)
@@ -416,6 +611,8 @@ async def cb_lyrics_paginate(
         lyr.plain_lyrics,
         page=page,
         edit=True,
+        synced_lyrics=lyr.synced_lyrics,
+        synced_mode=synced_mode,
     )
     await callback.answer()
 
@@ -430,7 +627,7 @@ async def cb_show_lyrics(
         await callback.answer()
         return
     track_key = callback.data.split(":", 1)[1]
-    if track_key in {"hint"} or track_key.startswith("p:"):
+    if track_key in {"hint", "ask"} or track_key.startswith("p:"):
         return
     track = await storage.get_track(track_key)
     if not track:
@@ -452,6 +649,8 @@ async def cb_show_lyrics(
         lyr.plain_lyrics,
         page=0,
         edit=False,
+        synced_lyrics=lyr.synced_lyrics,
+        synced_mode=False,
     )
     if sent:
         await storage.track_cleanup_messages(
@@ -459,27 +658,16 @@ async def cb_show_lyrics(
         )
 
 
-@router.message(Command("lyrics"))
-async def cmd_search_by_lyrics(
+async def _run_lyrics_snippet_search(
     message: Message,
-    command: CommandObject,
+    snippet: str,
+    user_id: int,
     lyrics_service: LyricsService,
     music_service: MusicService,
     storage: Storage,
     settings: Settings,
+    downloader: Downloader | None = None,
 ) -> None:
-    user_id = message.from_user.id if message.from_user else 0
-    snippet = (command.args or "").strip()
-    if len(snippet) < 3:
-        sent = await message.answer(
-            "📝 <b>Поиск песни по строчке из текста</b>\n"
-            "Пример: <code>/lyrics кто пойдет по следу одинокому</code>"
-        )
-        await storage.track_cleanup_messages(
-            message.chat.id, [message.message_id, sent.message_id], user_id=user_id
-        )
-        return
-
     status = await message.answer(
         f"📝 Ищу песню по строчке: <i>«{html.escape(snippet)}»</i>..."
     )
@@ -493,7 +681,13 @@ async def cmd_search_by_lyrics(
             "😔 Не удалось определить песню по этой строчке. Пробую обычный поиск..."
         )
         await run_search_and_reply(
-            message, snippet, user_id, music_service, storage, settings
+            message,
+            snippet,
+            user_id,
+            music_service,
+            storage,
+            settings,
+            downloader=downloader,
         )
         return
 
@@ -509,6 +703,7 @@ async def cmd_search_by_lyrics(
         )
         return
 
+    _prefetch_top_thumbnails(downloader, tracks)
     user_cfg = await storage.get_user_settings(user_id, TARGET_QUALITY)
     sid = await storage.create_search_session(
         user_id=user_id,
@@ -533,4 +728,76 @@ async def cmd_search_by_lyrics(
             page_size=settings.page_size,
             auto_clean=user_cfg.auto_clean,
         ),
+    )
+
+
+@router.message(_is_waiting_lyrics_query)
+async def on_lyrics_query_input(
+    message: Message,
+    lyrics_service: LyricsService,
+    music_service: MusicService,
+    storage: Storage,
+    settings: Settings,
+    pending_inputs: PendingInputStore,
+    downloader: Downloader | None = None,
+) -> None:
+    user_id = message.from_user.id if message.from_user else 0
+    act = pending_inputs.pop(user_id)
+    if act is None or not message.text:
+        return
+    snippet = " ".join(message.text.strip().split())
+    if len(snippet) < 3:
+        pending_inputs.set(user_id, "lyrics_search")
+        sent = await message.answer("⚠️ Введите хотя бы 3 символа строчки из песни (или /cancel).")
+        await storage.track_cleanup_messages(
+            message.chat.id, [message.message_id, sent.message_id], user_id=user_id
+        )
+        return
+    await _run_lyrics_snippet_search(
+        message,
+        snippet,
+        user_id,
+        lyrics_service,
+        music_service,
+        storage,
+        settings,
+        downloader=downloader,
+    )
+
+
+@router.message(Command("lyrics"))
+async def cmd_search_by_lyrics(
+    message: Message,
+    command: CommandObject,
+    lyrics_service: LyricsService,
+    music_service: MusicService,
+    storage: Storage,
+    settings: Settings,
+    pending_inputs: PendingInputStore | None = None,
+    downloader: Downloader | None = None,
+) -> None:
+    user_id = message.from_user.id if message.from_user else 0
+    snippet = (command.args or "").strip()
+    if len(snippet) < 3:
+        if pending_inputs is not None and user_id:
+            pending_inputs.set(user_id, "lyrics_search")
+        sent = await message.answer(
+            "📝 <b>Поиск песни по строчке из текста</b>\n"
+            "Просто отправьте строчку в следующем сообщении, например:\n"
+            "<code>кто пойдет по следу одинокому</code>"
+        )
+        await storage.track_cleanup_messages(
+            message.chat.id, [message.message_id, sent.message_id], user_id=user_id
+        )
+        return
+
+    await _run_lyrics_snippet_search(
+        message,
+        snippet,
+        user_id,
+        lyrics_service,
+        music_service,
+        storage,
+        settings,
+        downloader=downloader,
     )

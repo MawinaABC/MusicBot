@@ -14,6 +14,19 @@ from dotenv import load_dotenv
 from src.models import TARGET_QUALITY
 
 DEFAULT_ADMIN_ID: int = 1369376658
+DEFAULT_BOT_USERNAME: str = "MusicMawinaBot"
+DEFAULT_AUTOPOST_CHANNEL: str = "@MawinaMusic"
+
+
+def _parse_optional_channel(value: str | None, default: str | None) -> str | None:
+    if value is None:
+        return default
+    cleaned = value.strip()
+    if not cleaned:
+        return default
+    if cleaned.lower() in {"off", "none", "false", "0", "disabled"}:
+        return None
+    return cleaned
 
 
 def _parse_admin_ids(value: str | None) -> frozenset[int]:
@@ -43,6 +56,19 @@ def _parse_int(value: str | None, default: int, minimum: int = 1) -> int:
         return max(minimum, parsed)
     except ValueError:
         return default
+
+
+def _parse_hours_tuple(value: str | None, default: tuple[int, ...]) -> tuple[int, ...]:
+    if value is None or not value.strip():
+        return default
+    out: list[int] = []
+    for tok in value.replace(";", ",").replace(" ", ",").split(","):
+        t = tok.strip()
+        if t.isdigit():
+            h = int(t)
+            if 0 <= h <= 23 and h not in out:
+                out.append(h)
+    return tuple(sorted(out)) if out else default
 
 
 def _parse_optional_int(value: str | None) -> int | None:
@@ -96,6 +122,9 @@ class Settings:
     turso_database_url: str | None = None
     turso_auth_token: str | None = None
     database_url: str | None = None
+    audio_caption_branding: bool = True
+    autopost_channel_id: str | None = DEFAULT_AUTOPOST_CHANNEL
+    autopost_hours_utc: tuple[int, ...] = (9, 16)
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -210,4 +239,13 @@ def load_settings(require_token: bool = True) -> Settings:
         turso_database_url=os.getenv("TURSO_DATABASE_URL", "").strip() or None,
         turso_auth_token=os.getenv("TURSO_AUTH_TOKEN", "").strip() or None,
         database_url=os.getenv("DATABASE_URL", "").strip() or None,
+        audio_caption_branding=_parse_bool(
+            os.getenv("AUDIO_CAPTION_BRANDING"), default=True
+        ),
+        autopost_channel_id=_parse_optional_channel(
+            os.getenv("AUTOPOST_CHANNEL_ID"), default=DEFAULT_AUTOPOST_CHANNEL
+        ),
+        autopost_hours_utc=_parse_hours_tuple(
+            os.getenv("AUTOPOST_HOURS_UTC"), default=(9, 16)
+        ),
     )

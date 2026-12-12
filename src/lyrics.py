@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+from urllib.parse import quote
 
 import aiohttp
 
@@ -14,7 +15,9 @@ from src.models import LyricsResult
 LOGGER = logging.getLogger(__name__)
 
 _LRCLIB_BASE = "https://lrclib.net/api"
+_LYRICS_OVH_BASE = "https://api.lyrics.ovh/v1"
 _GENIUS_MULTI_SEARCH = "https://genius.com/api/search/multi"
+_LRC_TS_RE = re.compile(r"^\[(\d{2}:\d{2})(?:\.\d+)?\]\s*(.*)$")
 _LRCLIB_HEADERS = {
     "User-Agent": "MusicBot/2.0 (https://github.com/MawinaABC/MusicBot)",
     "Accept": "application/json",
@@ -24,6 +27,23 @@ _CLEAN_PARENS_RE = re.compile(
     re.I,
 )
 _FEAT_RE = re.compile(r"\s+(?:feat\.?|ft\.?|featuring)\s+.*$", re.I)
+
+
+def format_synced_lyrics(synced_lrc: str) -> str:
+    """Format LRC synced lyrics cleanly as '[MM:SS] Line' for easy reading and ringtone timing."""
+    out: list[str] = []
+    for raw_line in (synced_lrc or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _LRC_TS_RE.match(line)
+        if m:
+            ts, txt = m.group(1), m.group(2).strip()
+            if txt:
+                out.append(f"[{ts}] {txt}")
+        else:
+            out.append(line)
+    return "\n".join(out).strip()
 
 
 def _clean_for_lyrics(text: str) -> str:
@@ -97,10 +117,41 @@ class LyricsService:
                     items = await resp.json(content_type=None)
                     if isinstance(items, list):
                         best = self._pick_best_lrclib(items, duration)
-                        self._cache.set(cache_key, best)
-                        return best
+                        if best is not None:
+                            self._cache.set(cache_key, best)
+                            return best
         except Exception as exc:  # noqa: BLE001
             LOGGER.debug("LRCLIB /search failed: %s", exc)
+
+        # 3. Secondary fallback: lyrics.ovh (free, keyless)
+        if clean_artist and clean_title:
+            try:
+                ovh_url = f"{_LYRICS_OVH_BASE}/{quote(clean_artist, safe='')}/{quote(clean_title, safe='')}"
+                async with session.get(
+                    ovh_url,
+                    timeout=aiohttp.ClientTimeout(total=5),
+                    proxy=self.proxy_url,
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json(content_type=None)
+                        raw_lyr = str((data or {}).get("lyrics") or "").strip()
+                        if raw_lyr:
+                            # Strip common "Paroles de la chanson ..." first line header
+                            lines = raw_lyr.splitlines()
+                            if lines and lines[0].lower().startswith("paroles de la chanson"):
+                                raw_lyr = "\n".join(lines[1:]).strip()
+                            if raw_lyr:
+                                res = LyricsResult(
+                                    track_name=clean_title,
+                                    artist_name=clean_artist,
+                                    plain_lyrics=raw_lyr,
+                                    synced_lyrics=None,
+                                    source="lyrics.ovh",
+                                )
+                                self._cache.set(cache_key, res)
+                                return res
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("lyrics.ovh fallback failed: %s", exc)
 
         self._cache.set(cache_key, None, ttl_sec=300.0)
         return None

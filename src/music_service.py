@@ -1,4 +1,4 @@
-"""Coordinator for SoundCloud API v2 search, caching, discovery, radio, charts, and links."""
+"""Coordinator for search, caching, discovery, moods, My Wave 2.0, charts, links & tracklists."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ from src.http_client import HttpClient
 from src.link_resolver import LinkResolver, detect_music_platform
 from src.models import (
     CHART_GENRE_MAP,
+    MOOD_MIX_MAP,
     SEARCH_FILTER_KEYS,
+    WAVE_MODE_KEYS,
     SearchResult,
     Track,
 )
@@ -22,7 +24,12 @@ from src.providers.soundcloud import (
     entry_to_track,
     rank_soundcloud_entries,
 )
-from src.query_intel import extract_first_url, fallback_layout_fix, suggest_layout_fix
+from src.query_intel import (
+    extract_first_url,
+    fallback_layout_fix,
+    suggest_alias_or_translit,
+    suggest_layout_fix,
+)
 from src.storage import Storage
 
 LOGGER = logging.getLogger(__name__)
@@ -57,6 +64,9 @@ class MusicService:
         self._search_sf: SingleFlight[tuple[str, str, int], list[Track]] = SingleFlight()
         self._charts_cache: TTLCache[tuple[str, str], list[Track]] = TTLCache(
             max_entries=32, ttl_sec=900.0
+        )
+        self._mood_cache: TTLCache[str, list[Track]] = TTLCache(
+            max_entries=16, ttl_sec=900.0
         )
 
     @property
@@ -125,12 +135,12 @@ class MusicService:
         limit: int = 24,
         filter_mode: str = "originals",
     ) -> SearchResult:
-        """Intelligent search supporting URLs, RU<->EN layout auto-fix, and filters."""
+        """Intelligent search supporting URLs, RU<->EN layout fix, aliases, spell-check & filters."""
         clean_query = " ".join(query.strip().split())
         if not clean_query:
             return SearchResult(tracks=[], effective_query="", filter_mode=filter_mode)
 
-        # 1. URL handling (SoundCloud / Spotify / YouTube / Apple Music / Yandex Music)
+        # 1. URL handling (SoundCloud / Spotify / Deezer / YouTube / Apple / Yandex / Shazam / TikTok)
         url = extract_first_url(clean_query)
         if url and detect_music_platform(url):
             resolved = await self.resolve_link(url, limit=limit)
@@ -171,12 +181,88 @@ class MusicService:
                     effective_query = fallback_fix
                     corrected_from = clean_query
 
+        # 5. Fallback phonetic artist alias / transliteration (e.g. 'билли айлиш bad guy')
+        if not tracks:
+            alias_fix = suggest_alias_or_translit(clean_query)
+            if alias_fix and alias_fix.lower() != clean_query.lower():
+                alias_tracks = await self._cached_sc_search(
+                    alias_fix, limit=limit, filter_mode=filter_mode
+                )
+                if alias_tracks:
+                    tracks = alias_tracks
+                    effective_query = alias_fix
+                    corrected_from = clean_query
+
+        # 6. Smart catalog spell-correction fallback (e.g. typos like 'blinding lites')
+        if not tracks:
+            try:
+                canonical = await self.link_resolver.resolve_canonical_query(clean_query)
+            except Exception:  # noqa: BLE001
+                canonical = None
+            if canonical and canonical.lower() != clean_query.lower():
+                spell_tracks = await self._cached_sc_search(
+                    canonical, limit=limit, filter_mode=filter_mode
+                )
+                if spell_tracks:
+                    tracks = spell_tracks
+                    effective_query = canonical
+                    corrected_from = clean_query
+
         return SearchResult(
             tracks=tracks,
             provider="soundcloud",
             effective_query=effective_query,
             corrected_from=corrected_from,
             filter_mode=filter_mode,
+        )
+
+    async def _resolve_queries_batch(
+        self, queries: list[str], max_tracks: int = 20
+    ) -> list[Track]:
+        """Resolve multiple song queries concurrently into top-1 playable tracks preserving order."""
+        sem = asyncio.Semaphore(4)
+
+        async def _find_one(q: str) -> Track | None:
+            async with sem:
+                try:
+                    found = await self._cached_sc_search(
+                        q, limit=5, filter_mode="originals"
+                    )
+                    if found:
+                        return found[0]
+                    alias_q = suggest_alias_or_translit(q)
+                    if alias_q:
+                        found = await self._cached_sc_search(
+                            alias_q, limit=5, filter_mode="originals"
+                        )
+                        if found:
+                            return found[0]
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.debug("Batch query lookup failed for %r: %s", q, exc)
+                return None
+
+        results = await asyncio.gather(*(_find_one(q) for q in queries[:max_tracks]))
+        tracks: list[Track] = []
+        seen: set[str] = set()
+        for tr in results:
+            if tr is not None and tr.key not in seen:
+                seen.add(tr.key)
+                tracks.append(tr)
+        if tracks:
+            await self.storage.save_tracks(tracks)
+        return tracks
+
+    async def search_tracklist(
+        self, lines: list[str], max_tracks: int = 12
+    ) -> SearchResult:
+        """Resolve a user-pasted multi-line tracklist into a downloadable batch session."""
+        tracks = await self._resolve_queries_batch(lines, max_tracks=max_tracks)
+        return SearchResult(
+            tracks=tracks,
+            provider="soundcloud",
+            effective_query=f"Список ({len(tracks)} тр.)",
+            source_label=f"📋 Список треков ({len(tracks)}/{len(lines[:max_tracks])})",
+            allow_batch=len(tracks) > 1,
         )
 
     async def resolve_link(self, url: str, limit: int = 30) -> SearchResult | None:
@@ -199,6 +285,19 @@ class MusicService:
                 effective_query=resolved.label,
                 source_label=f"🔗 {resolved.label}",
                 allow_batch=is_collection,
+            )
+
+        # Multi-track external playlist / album (Spotify / Deezer)
+        if resolved.track_queries:
+            tracks = await self._resolve_queries_batch(
+                list(resolved.track_queries), max_tracks=min(limit, 20)
+            )
+            return SearchResult(
+                tracks=tracks,
+                provider="soundcloud",
+                effective_query=resolved.label,
+                source_label=f"🔗 {resolved.label}",
+                allow_batch=len(tracks) > 1,
             )
 
         if resolved.search_query:
@@ -310,11 +409,48 @@ class MusicService:
             await self.storage.save_tracks(tracks)
         return tracks[:limit]
 
-    async def build_my_wave(self, user_id: int, limit: int = 24) -> list[Track]:
-        """Build a personalized 'My Wave' recommendation mix from favorites & history."""
+    async def build_mood_mix(
+        self, mood_slug: str, limit: int = 24, refresh: bool = False
+    ) -> tuple[str, list[Track]]:
+        """Build a curated, shuffled mood/activity mix ('drive', 'workout', 'chill', etc.)."""
+        label, queries = MOOD_MIX_MAP.get(
+            mood_slug, MOOD_MIX_MAP["drive"]
+        )
+        if not refresh:
+            hit, cached = self._mood_cache.get(mood_slug)
+            if hit and cached:
+                out = list(cached)
+                random.shuffle(out)
+                return label, out[:limit]
+
+        batches = await asyncio.gather(
+            *(self._cached_sc_search(q, limit=12) for q in queries),
+            return_exceptions=True,
+        )
+        tracks: list[Track] = []
+        seen: set[str] = set()
+        for batch in batches:
+            if not isinstance(batch, list):
+                continue
+            for tr in batch:
+                if tr.key not in seen:
+                    seen.add(tr.key)
+                    tracks.append(tr)
+
+        random.shuffle(tracks)
+        if tracks:
+            self._mood_cache.set(mood_slug, list(tracks))
+            await self.storage.save_tracks(tracks[:limit])
+        return label, tracks[:limit]
+
+    async def build_my_wave(
+        self, user_id: int, limit: int = 24, mode: str = "taste"
+    ) -> list[Track]:
+        """Build a personalized 'My Wave 2.0' mix with vibe tuning ('taste'|'discover'|'energy'|'chill')."""
+        safe_mode = mode if mode in WAVE_MODE_KEYS else "taste"
         favs, hist = await asyncio.gather(
-            self.storage.get_favorites(user_id, limit=20),
-            self.storage.get_user_history(user_id, limit=15),
+            self.storage.get_favorites(user_id, limit=25),
+            self.storage.get_user_history(user_id, limit=20),
         )
         pool: list[Track] = []
         seen_seed: set[str] = set()
@@ -324,33 +460,65 @@ class MusicService:
                 pool.append(t)
 
         if not pool:
+            if safe_mode == "energy":
+                _, mix = await self.build_mood_mix("workout", limit=limit)
+                return mix
+            if safe_mode == "chill":
+                _, mix = await self.build_mood_mix("chill", limit=limit)
+                return mix
             return await self.get_charts(kind="trending", genre_slug="all", limit=limit)
 
-        # Pick up to 3 diverse seeds (favoring numeric SoundCloud track IDs)
-        numeric_seeds = [t for t in pool if t.raw_id.isdigit()]
-        chosen_pool = numeric_seeds or pool
-        seeds = random.sample(chosen_pool, k=min(3, len(chosen_pool)))
+        # Pick up to 3 artist-diverse seeds (prioritizing favorites and numeric IDs)
+        numeric_favs = [t for t in favs if t.raw_id.isdigit()]
+        numeric_all = [t for t in pool if t.raw_id.isdigit()]
+        candidate_pool = (numeric_favs * 2 + numeric_all) if numeric_all else pool
 
-        batches = await asyncio.gather(
-            *(self.get_similar_tracks(seed, limit=12) for seed in seeds),
-            return_exceptions=True,
-        )
+        seeds: list[Track] = []
+        used_artists: set[str] = set()
+        shuffled_candidates = list(candidate_pool)
+        random.shuffle(shuffled_candidates)
+        for cand in shuffled_candidates:
+            art_k = (cand.artist or "").lower()
+            if cand.key in {s.key for s in seeds}:
+                continue
+            if art_k and art_k in used_artists and len(shuffled_candidates) > 3:
+                continue
+            seeds.append(cand)
+            if art_k:
+                used_artists.add(art_k)
+            if len(seeds) >= 3:
+                break
+        if not seeds:
+            seeds = random.sample(pool, k=min(3, len(pool)))
+
+        coros: list[Any] = [self.get_similar_tracks(seed, limit=12) for seed in seeds]
+        if safe_mode == "energy":
+            coros.append(self._cached_sc_search("energetic hits phonk dance", limit=12))
+        elif safe_mode == "chill":
+            coros.append(self._cached_sc_search("chill lofi night ambient", limit=12))
+
+        batches = await asyncio.gather(*coros, return_exceptions=True)
         known_keys = {t.key for t in pool}
+        known_artists = {(t.artist or "").strip().lower() for t in pool if t.artist}
+
         wave: list[Track] = []
         seen_out: set[str] = set()
         for batch in batches:
             if not isinstance(batch, list):
                 continue
             for tr in batch:
-                if tr.key not in known_keys and tr.key not in seen_out:
-                    seen_out.add(tr.key)
-                    wave.append(tr)
+                if tr.key in known_keys or tr.key in seen_out:
+                    continue
+                if safe_mode == "discover" and tr.artist and tr.artist.strip().lower() in known_artists:
+                    continue
+                seen_out.add(tr.key)
+                wave.append(tr)
 
         random.shuffle(wave)
         if len(wave) < 6:
             extra = await self.get_charts(kind="trending", genre_slug="all", limit=18)
             for tr in extra:
-                if tr.key not in seen_out:
+                if tr.key not in seen_out and tr.key not in known_keys:
                     seen_out.add(tr.key)
                     wave.append(tr)
 

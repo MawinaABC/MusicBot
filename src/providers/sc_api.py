@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from src.cache import SingleFlight, TTLCache
 from src.http_client import HttpClient
 
 if TYPE_CHECKING:
@@ -210,6 +211,10 @@ class SoundCloudApiClient:
         self.proxy_url = proxy_url
         self._client_id: str | None = None
         self._id_lock = asyncio.Lock()
+        self._stream_url_cache: TTLCache[str, str] = TTLCache(
+            max_entries=128, ttl_sec=90.0
+        )
+        self._stream_url_sf: SingleFlight[str, str | None] = SingleFlight()
 
     @property
     def has_client_id(self) -> bool:
@@ -303,31 +308,40 @@ class SoundCloudApiClient:
         )
         session = self.http_client.get_session()
 
-        for attempt in range(2):
+        for attempt in range(3):
             client_id = await self.get_client_id(force_refresh=(attempt == 1))
             req_params = dict(params or {})
             req_params["client_id"] = client_id
             timeout = aiohttp.ClientTimeout(total=timeout_sec)
 
-            async with session.get(
-                url,
-                params=req_params,
-                headers=_SC_HEADERS,
-                timeout=timeout,
-                proxy=self.proxy_url,
-            ) as resp:
-                if resp.status in (401, 403) and attempt == 0:
-                    LOGGER.info(
-                        "SoundCloud client_id rejected (HTTP %s); rotating...",
-                        resp.status,
-                    )
-                    self._client_id = None
+            try:
+                async with session.get(
+                    url,
+                    params=req_params,
+                    headers=_SC_HEADERS,
+                    timeout=timeout,
+                    proxy=self.proxy_url,
+                ) as resp:
+                    if resp.status in (401, 403) and attempt == 0:
+                        LOGGER.info(
+                            "SoundCloud client_id rejected (HTTP %s); rotating...",
+                            resp.status,
+                        )
+                        self._client_id = None
+                        continue
+                    if resp.status in (429, 500, 502, 503, 504) and attempt < 2:
+                        await asyncio.sleep(0.35 * (attempt + 1))
+                        continue
+                    if resp.status != 200:
+                        raise SoundCloudApiError(
+                            f"SoundCloud API v2 returned HTTP {resp.status} for {path_or_url}"
+                        )
+                    return await resp.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt < 2:
+                    await asyncio.sleep(0.35 * (attempt + 1))
                     continue
-                if resp.status != 200:
-                    raise SoundCloudApiError(
-                        f"SoundCloud API v2 returned HTTP {resp.status} for {path_or_url}"
-                    )
-                return await resp.json(content_type=None)
+                raise SoundCloudApiError(f"SoundCloud API v2 network error: {exc}") from exc
 
         raise SoundCloudApiError("SoundCloud API v2 auth failed after refresh")
 
@@ -484,16 +498,25 @@ class SoundCloudApiClient:
         return await self._hydrate_playlist_tracks(raw_tracks, limit=limit)
 
     async def resolve_stream_url(self, transcoding_url: str) -> str | None:
-        """Resolve a SoundCloud transcoding locator URL into a signed CDN download URL."""
+        """Resolve a SoundCloud transcoding locator URL into a signed CDN download URL (TTL cached)."""
         if not transcoding_url:
             return None
-        try:
-            data = await self._api_get(transcoding_url, timeout_sec=8.0)
-            signed = str(data.get("url") or "").strip()
-            return signed or None
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.debug("Failed to resolve transcoding URL: %s", exc)
+        hit, cached = self._stream_url_cache.get(transcoding_url)
+        if hit and cached:
+            return cached
+
+        async def _resolve() -> str | None:
+            try:
+                data = await self._api_get(transcoding_url, timeout_sec=8.0)
+                signed = str(data.get("url") or "").strip()
+                if signed:
+                    self._stream_url_cache.set(transcoding_url, signed)
+                    return signed
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Failed to resolve transcoding URL: %s", exc)
             return None
+
+        return await self._stream_url_sf.do(transcoding_url, _resolve)
 
     async def _follow_short_redirect(self, url: str) -> str:
         lower = url.lower()

@@ -75,6 +75,7 @@ async def _deliver_fx(
     settings: Settings,
     music_service: MusicService | None = None,
     trim_range: tuple[int, int] | None = None,
+    bot_username: str | None = None,
 ) -> None:
     cache_key = (
         f"trim_{trim_range[0]}_{trim_range[1]}"
@@ -82,10 +83,18 @@ async def _deliver_fx(
         else fx_preset
     )
     is_voice = fx_preset == "voice"
+    is_video_note = fx_preset == "circle"
     fx_label = (
         f"Фрагмент {trim_range[0] // 60}:{trim_range[0] % 60:02d}–{trim_range[1] // 60}:{trim_range[1] % 60:02d}"
         if fx_preset == "trim" and trim_range
         else FX_PRESETS.get(fx_preset, (fx_preset, fx_preset))[1]
+    )
+    user_cfg = await storage.get_user_settings(user_id)
+    clean_bot = (bot_username or "").strip().lstrip("@")
+    brand_suffix = (
+        f" · @{clean_bot}"
+        if (settings.audio_caption_branding and clean_bot and not user_cfg.hide_branding)
+        else ""
     )
 
     # 1. Instant FX cache check (with stale file_id self-healing)
@@ -95,14 +104,16 @@ async def _deliver_fx(
             if is_voice:
                 await message.answer_voice(
                     voice=cached_fid,
-                    caption=f"🎤 {html.escape(track.display_name)}",
+                    caption=f"🎤 {html.escape(track.display_name)}{brand_suffix}",
                 )
+            elif is_video_note:
+                await message.answer_video_note(video_note=cached_fid)
             else:
                 await message.answer_audio(
                     audio=cached_fid,
                     title=f"{track.title} ({fx_label})",
                     performer=track.artist,
-                    caption=f"🎚 <b>{html.escape(fx_label)}</b>",
+                    caption=f"🎚 <b>{html.escape(fx_label)}</b>{brand_suffix}",
                 )
             if await storage.get_user_auto_clean(user_id):
                 await cleanup_chat_messages(bot, storage, message.chat.id, user_id=user_id)
@@ -120,10 +131,12 @@ async def _deliver_fx(
     res = None
     try:
         try:
-            await bot.send_chat_action(
-                chat_id=message.chat.id,
-                action=ChatAction.RECORD_VOICE if is_voice else ChatAction.UPLOAD_VOICE,
+            action = (
+                ChatAction.RECORD_VIDEO_NOTE
+                if is_video_note
+                else (ChatAction.RECORD_VOICE if is_voice else ChatAction.UPLOAD_VOICE)
             )
+            await bot.send_chat_action(chat_id=message.chat.id, action=action)
         except Exception:  # noqa: BLE001
             pass
 
@@ -143,9 +156,16 @@ async def _deliver_fx(
             sent = await message.answer_voice(
                 voice=FSInputFile(res.file_path, filename=res.filename),
                 duration=res.duration or None,
-                caption=f"🎤 {html.escape(track.display_name)}",
+                caption=f"🎤 {html.escape(track.display_name)}{brand_suffix}",
             )
             file_id = sent.voice.file_id if sent.voice else None
+        elif res.is_video_note:
+            sent = await message.answer_video_note(
+                video_note=FSInputFile(res.file_path, filename=res.filename),
+                duration=res.duration or None,
+                length=360,
+            )
+            file_id = sent.video_note.file_id if sent.video_note else None
         else:
             thumb = (
                 BufferedInputFile(res.thumbnail_bytes, filename="cover.jpg")
@@ -158,7 +178,7 @@ async def _deliver_fx(
                 performer=res.artist,
                 duration=res.duration or None,
                 thumbnail=thumb,
-                caption=f"🎚 <b>{html.escape(res.fx_label)}</b>",
+                caption=f"🎚 <b>{html.escape(res.fx_label)}</b>{brand_suffix}",
             )
             file_id = sent.audio.file_id if sent.audio else None
 
@@ -195,6 +215,7 @@ async def cb_apply_fx(
     settings: Settings,
     pending_inputs: PendingInputStore,
     music_service: MusicService | None = None,
+    bot_username: str | None = None,
 ) -> None:
     if not callback.message or not callback.data:
         await callback.answer()
@@ -234,6 +255,7 @@ async def cb_apply_fx(
         audio_fx=audio_fx,
         settings=settings,
         music_service=music_service,
+        bot_username=bot_username,
     )
 
 
@@ -245,6 +267,7 @@ async def on_trim_range_input(
     settings: Settings,
     pending_inputs: PendingInputStore,
     music_service: MusicService | None = None,
+    bot_username: str | None = None,
 ) -> None:
     user_id = message.from_user.id if message.from_user else 0
     act = pending_inputs.pop(user_id)
@@ -283,4 +306,5 @@ async def on_trim_range_input(
         settings=settings,
         music_service=music_service,
         trim_range=parsed,
+        bot_username=bot_username,
     )

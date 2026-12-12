@@ -1,4 +1,4 @@
-"""Personal Music Library: Favorites, Playlists (with sharing), History, and Stats."""
+"""Personal Music Library: Favorites, Power Playlists (save/rename/shuffle/share), History & Rich Stats."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from src.config import Settings
+from src.config import DEFAULT_BOT_USERNAME, Settings
 from src.downloader import Downloader
 from src.handlers.delivery import deliver_batch, deliver_track
 from src.handlers.search import run_search_and_reply
@@ -20,14 +20,51 @@ from src.keyboards import (
     build_favorites_keyboard,
     build_history_keyboard,
     build_playlist_detail_keyboard,
+    build_playlist_share_keyboard,
     build_playlists_keyboard,
 )
 from src.middlewares import PendingInputStore
-from src.models import TARGET_QUALITY
+from src.models import TARGET_QUALITY, Track, UserStats
 from src.music_service import MusicService
 from src.storage import Storage
 
 router = Router(name="library")
+
+
+def _format_total_duration(tracks: list[Track]) -> str:
+    total_sec = sum(max(0, t.duration) for t in tracks)
+    if total_sec < 60:
+        return ""
+    mins = total_sec // 60
+    hours, rem_mins = divmod(mins, 60)
+    if hours:
+        return f" · {hours} ч {rem_mins} мин"
+    return f" · {mins} мин"
+
+
+def _format_listening_time(total_sec: int) -> str:
+    if total_sec < 60:
+        return "менее минуты"
+    mins = total_sec // 60
+    hours, rem_mins = divmod(mins, 60)
+    if hours >= 24:
+        days, rem_h = divmod(hours, 24)
+        return f"{days} д {rem_h} ч"
+    if hours:
+        return f"{hours} ч {rem_mins} мин"
+    return f"{mins} мин"
+
+
+def _listener_rank_badge(total_downloads: int) -> str:
+    if total_downloads >= 200:
+        return "👑 Легенда музыки"
+    if total_downloads >= 75:
+        return "💎 Аудиофил"
+    if total_downloads >= 25:
+        return "🔥 Меломан"
+    if total_downloads >= 5:
+        return "🎧 Слушатель"
+    return "🌱 Новичок"
 
 
 def _is_waiting_playlist_name(
@@ -42,6 +79,20 @@ def _is_waiting_playlist_name(
         return False
     act = pending_inputs.peek(message.from_user.id)
     return act is not None and act.kind == "new_playlist"
+
+
+def _is_waiting_playlist_rename(
+    message: Message, pending_inputs: PendingInputStore | None = None
+) -> bool:
+    if (
+        not message.from_user
+        or not message.text
+        or message.text.startswith("/")
+        or pending_inputs is None
+    ):
+        return False
+    act = pending_inputs.peek(message.from_user.id)
+    return act is not None and act.kind == "rename_playlist"
 
 
 # ------------------------------------------------------------ Favorites (/fav)
@@ -62,8 +113,9 @@ async def _render_favorites(
             "Нажмите <code>❤️ В избранное</code> под любой песней, чтобы сохранить её сюда."
         )
     else:
+        dur_str = _format_total_duration(tracks)
         text = (
-            f"❤️ <b>Избранное</b> · Треков: <b>{len(tracks)}</b>\n"
+            f"❤️ <b>Избранное</b> · Треков: <b>{len(tracks)}</b>{dur_str}\n"
             "Нажмите на трек, чтобы послушать:"
         )
     kb = build_favorites_keyboard(
@@ -144,7 +196,7 @@ async def cb_toggle_fav_on_audio(
 async def cb_toggle_fav_on_card(
     callback: CallbackQuery, storage: Storage
 ) -> None:
-    """Toggle favorite on track quality card without losing search session navigation."""
+    """Toggle favorite on track card without losing search session navigation."""
     if not callback.message or not callback.data:
         await callback.answer()
         return
@@ -182,6 +234,7 @@ async def cb_quick_deliver_track(
     downloader: Downloader,
     settings: Settings,
     music_service: MusicService | None = None,
+    bot_username: str | None = None,
 ) -> None:
     """Instant 1-click delivery used by Favorites, Playlists, Charts, and History lists."""
     if not callback.message or not callback.data:
@@ -206,6 +259,7 @@ async def cb_quick_deliver_track(
         music_service=music_service,
         card_msg_id=None,
         run_auto_clean=False,
+        bot_username=bot_username,
     )
 
 
@@ -216,6 +270,7 @@ async def cb_fav_random(
     downloader: Downloader,
     settings: Settings,
     music_service: MusicService | None = None,
+    bot_username: str | None = None,
 ) -> None:
     if not callback.message:
         await callback.answer()
@@ -226,7 +281,7 @@ async def cb_fav_random(
         await callback.answer("Избранное пусто.", show_alert=True)
         return
     chosen = random.choice(tracks)
-    await callback.answer(f"🔀 {chosen.title}")
+    await callback.answer(f"🎲 {chosen.title}")
     await deliver_track(
         message=callback.message,
         bot=callback.bot,
@@ -238,36 +293,44 @@ async def cb_fav_random(
         settings=settings,
         music_service=music_service,
         run_auto_clean=False,
+        bot_username=bot_username,
     )
 
 
-@router.callback_query(F.data == "fav:all")
+@router.callback_query(F.data.in_({"fav:all", "fav:shf"}))
 async def cb_fav_all(
     callback: CallbackQuery,
     storage: Storage,
     downloader: Downloader,
     settings: Settings,
     music_service: MusicService | None = None,
+    bot_username: str | None = None,
 ) -> None:
-    if not callback.message:
+    if not callback.message or not callback.data:
         await callback.answer()
         return
+    shuffle = callback.data == "fav:shf"
     user_id = callback.from_user.id
-    tracks = await storage.get_favorites(user_id, limit=settings.max_batch_tracks)
+    tracks = await storage.get_favorites(user_id, limit=200)
     if not tracks:
         await callback.answer("Избранное пусто.", show_alert=True)
         return
-    await callback.answer(f"▶️ Отправляю {len(tracks)} треков...")
+    count = min(len(tracks), settings.max_batch_tracks)
+    await callback.answer(
+        f"🔀 Отправляю вперемешку ({count} тр.)..." if shuffle else f"▶️ Отправляю {count} треков..."
+    )
     await deliver_batch(
         message=callback.message,
         bot=callback.bot,
         user_id=user_id,
         tracks=tracks,
-        title="❤️ Избранное",
+        title="🔀 Избранное (микс)" if shuffle else "❤️ Избранное",
         storage=storage,
         downloader=downloader,
         settings=settings,
         music_service=music_service,
+        shuffle=shuffle,
+        bot_username=bot_username,
     )
 
 
@@ -320,6 +383,44 @@ async def cb_hub_playlists(callback: CallbackQuery, storage: Storage) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("pl:save:"))
+async def cb_save_session_as_playlist(
+    callback: CallbackQuery, storage: Storage, settings: Settings
+) -> None:
+    """Save an entire search/wave/mood/link session into a personal playlist in 1 tap."""
+    if not callback.message or not callback.data:
+        await callback.answer()
+        return
+    sid = callback.data.split(":", 2)[2]
+    session = await storage.get_search_session_full(sid)
+    if not session or not session.track_keys:
+        await callback.answer("Подборка устарела.", show_alert=True)
+        return
+    raw_name = (session.source_label or session.query or "Моя подборка").strip()
+    # Strip leading decorative icon prefixes cleanly
+    clean_name = raw_name.lstrip("🔗🌊🎭📻👤📋 ").strip()[:48] or "Моя подборка"
+    pl = await storage.create_playlist_with_tracks(
+        callback.from_user.id, clean_name, session.track_keys
+    )
+    tracks = await storage.get_playlist_tracks(pl.id)
+    dur_str = _format_total_duration(tracks)
+    await callback.answer(f"💾 Плейлист «{pl.name}» сохранён!")
+    sent = await callback.message.answer(
+        f"✅ <b>Плейлист «{html.escape(pl.name)}» сохранён!</b>\n"
+        f"Треков: <b>{len(tracks)}</b>{dur_str}",
+        reply_markup=build_playlist_detail_keyboard(
+            playlist=pl,
+            tracks=tracks,
+            page=0,
+            is_owner=True,
+            page_size=settings.page_size,
+        ),
+    )
+    await storage.track_cleanup_messages(
+        callback.message.chat.id, [sent.message_id], user_id=callback.from_user.id
+    )
+
+
 @router.callback_query(F.data.startswith("pl:new"))
 async def cb_playlist_new(
     callback: CallbackQuery,
@@ -340,6 +441,71 @@ async def cb_playlist_new(
         callback.message.chat.id, [sent.message_id], user_id=callback.from_user.id
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("pl:ren:"))
+async def cb_playlist_rename_prompt(
+    callback: CallbackQuery,
+    storage: Storage,
+    pending_inputs: PendingInputStore,
+) -> None:
+    if not callback.message or not callback.data:
+        await callback.answer()
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or not parts[2].isdigit():
+        await callback.answer()
+        return
+    pl = await storage.get_playlist_by_id(int(parts[2]))
+    if not pl or pl.user_id != callback.from_user.id:
+        await callback.answer("Плейлист недоступен.", show_alert=True)
+        return
+    pending_inputs.set(callback.from_user.id, "rename_playlist", payload=str(pl.id))
+    sent = await callback.message.answer(
+        f"✏️ Введите новое название для плейлиста <b>«{html.escape(pl.name)}»</b>.\n"
+        "Для отмены отправьте /cancel."
+    )
+    await storage.track_cleanup_messages(
+        callback.message.chat.id, [sent.message_id], user_id=callback.from_user.id
+    )
+    await callback.answer()
+
+
+@router.message(_is_waiting_playlist_rename)
+async def on_playlist_rename_input(
+    message: Message,
+    storage: Storage,
+    settings: Settings,
+    pending_inputs: PendingInputStore,
+) -> None:
+    user_id = message.from_user.id if message.from_user else 0
+    act = pending_inputs.pop(user_id)
+    if act is None or not message.text or not act.payload.isdigit():
+        return
+    new_name = " ".join(message.text.strip().split())[:48]
+    if not new_name:
+        await message.answer("⚠️ Название не может быть пустым.")
+        return
+    updated = await storage.rename_playlist(int(act.payload), user_id, new_name)
+    if not updated:
+        await message.answer("⚠️ Не удалось переименовать плейлист.")
+        return
+    tracks = await storage.get_playlist_tracks(updated.id)
+    dur_str = _format_total_duration(tracks)
+    sent = await message.answer(
+        f"✅ Плейлист переименован в <b>{html.escape(updated.name)}</b>!\n"
+        f"Треков: <b>{len(tracks)}</b>{dur_str}",
+        reply_markup=build_playlist_detail_keyboard(
+            playlist=updated,
+            tracks=tracks,
+            page=0,
+            is_owner=True,
+            page_size=settings.page_size,
+        ),
+    )
+    await storage.track_cleanup_messages(
+        message.chat.id, [message.message_id, sent.message_id], user_id=user_id
+    )
 
 
 @router.message(_is_waiting_playlist_name)
@@ -449,9 +615,10 @@ async def cb_playlist_view(
     tracks = await storage.get_playlist_tracks(pl.id)
     user_id = callback.from_user.id
     is_owner = pl.user_id == user_id
+    dur_str = _format_total_duration(tracks)
     body = (
         f"📂 <b>Плейлист: {html.escape(pl.name)}</b>\n"
-        f"Треков: <b>{len(tracks)}</b>"
+        f"Треков: <b>{len(tracks)}</b>{dur_str}"
         + ("\n<i>Плейлист пуст. Добавляйте треки кнопкой «➕ Плейлист» под любой песней.</i>" if not tracks else "")
     )
     try:
@@ -489,9 +656,10 @@ async def cb_playlist_remove_track(
         await callback.answer()
         return
     tracks = await storage.get_playlist_tracks(pl.id)
+    dur_str = _format_total_duration(tracks)
     try:
         await callback.message.edit_text(
-            f"📂 <b>Плейлист: {html.escape(pl.name)}</b>\nТреков: <b>{len(tracks)}</b>",
+            f"📂 <b>Плейлист: {html.escape(pl.name)}</b>\nТреков: <b>{len(tracks)}</b>{dur_str}",
             reply_markup=build_playlist_detail_keyboard(
                 playlist=pl,
                 tracks=tracks,
@@ -542,12 +710,13 @@ async def cb_playlist_share(
     uname = bot_username
     if not uname:
         me = await callback.bot.get_me()
-        uname = me.username or "music_bot"
-    link = f"https://t.me/{uname}?start=pl_{pl.share_code}"
+        uname = me.username or DEFAULT_BOT_USERNAME
+    link = f"https://t.me/{uname}?start=pl_{pl.share_code}_r{callback.from_user.id}"
     await callback.message.answer(
         f"🔗 <b>Ссылка на плейлист «{html.escape(pl.name)}»:</b>\n"
         f"<code>{html.escape(link)}</code>\n\n"
-        "Перешлите эту ссылку другу — он сможет прослушать и сохранить плейлист себе в 1 клик!"
+        "Нажмите кнопку ниже, чтобы отправить плейлист другу в одно касание!",
+        reply_markup=build_playlist_share_keyboard(link, pl.name),
     )
     await callback.answer("🔗 Ссылка создана")
 
@@ -568,10 +737,11 @@ async def cb_playlist_clone(
         await callback.answer("Не удалось скопировать плейлист.", show_alert=True)
         return
     tracks = await storage.get_playlist_tracks(cloned.id)
+    dur_str = _format_total_duration(tracks)
     try:
         await callback.message.edit_text(
             f"💾 <b>Плейлист «{html.escape(cloned.name)}» сохранён в вашу библиотеку!</b>\n"
-            f"Треков: <b>{len(tracks)}</b>",
+            f"Треков: <b>{len(tracks)}</b>{dur_str}",
             reply_markup=build_playlist_detail_keyboard(
                 playlist=cloned,
                 tracks=tracks,
@@ -585,13 +755,14 @@ async def cb_playlist_clone(
     await callback.answer("💾 Плейлист сохранён!")
 
 
-@router.callback_query(F.data.startswith("pl:all:"))
+@router.callback_query(F.data.startswith("pl:all:") | F.data.startswith("pl:shf:"))
 async def cb_playlist_send_all(
     callback: CallbackQuery,
     storage: Storage,
     downloader: Downloader,
     settings: Settings,
     music_service: MusicService | None = None,
+    bot_username: str | None = None,
 ) -> None:
     if not callback.message or not callback.data:
         await callback.answer()
@@ -600,6 +771,7 @@ async def cb_playlist_send_all(
     if len(parts) != 3 or not parts[2].isdigit():
         await callback.answer()
         return
+    shuffle = parts[1] == "shf"
     pl = await storage.get_playlist_by_id(int(parts[2]))
     if not pl:
         await callback.answer("Плейлист не найден.", show_alert=True)
@@ -608,17 +780,23 @@ async def cb_playlist_send_all(
     if not tracks:
         await callback.answer("Плейлист пуст.", show_alert=True)
         return
-    await callback.answer(f"▶️ Отправляю плейлист ({len(tracks)} тр.)...")
+    await callback.answer(
+        f"🔀 Отправляю вперемешку ({len(tracks)} тр.)..."
+        if shuffle
+        else f"▶️ Отправляю плейлист ({len(tracks)} тр.)..."
+    )
     await deliver_batch(
         message=callback.message,
         bot=callback.bot,
         user_id=callback.from_user.id,
         tracks=tracks,
-        title=f"📂 {pl.name}",
+        title=f"🔀 {pl.name}" if shuffle else f"📂 {pl.name}",
         storage=storage,
         downloader=downloader,
         settings=settings,
         music_service=music_service,
+        shuffle=shuffle,
+        bot_username=bot_username,
     )
 
 
@@ -730,19 +908,50 @@ async def cb_history_repeat_query(
 # ------------------------------------------------------------ Stats (/stats)
 
 
-def _format_stats(stats) -> str:
+def _format_stats(stats: UserStats) -> str:
+    rank = _listener_rank_badge(stats.total_downloads)
     lines = [
-        "📊 <b>Твоя музыкальная статистика</b>\n",
+        f"📊 <b>Твой музыкальный профиль</b> · {rank}\n",
         f"⬇️ Прослушано треков: <b>{stats.total_downloads}</b>",
         f"🎵 Уникальных песен: <b>{stats.unique_tracks}</b>",
-        f"❤️ В избранном: <b>{stats.favorites_count}</b>",
-        f"📂 Плейлистов: <b>{stats.playlists_count}</b>",
     ]
+    if stats.total_duration_sec > 0:
+        lines.append(
+            f"⏱ Времени с музыкой: <b>{_format_listening_time(stats.total_duration_sec)}</b>"
+        )
+    if stats.top_genre:
+        lines.append(f"🎼 Любимый жанр: <b>{html.escape(stats.top_genre)}</b>")
+    lines.append(
+        f"❤️ В избранном: <b>{stats.favorites_count}</b> · 📂 Плейлистов: <b>{stats.playlists_count}</b>"
+    )
+    if stats.referrals_count > 0:
+        vip_tag = " · 👑 VIP Меломан" if stats.referrals_count >= 5 else " · 🌟 Амбассадор"
+        lines.append(f"👥 Приглашено друзей: <b>{stats.referrals_count}</b>{vip_tag}")
     if stats.top_artists:
         lines.append("\n🏆 <b>Любимые исполнители:</b>")
         for idx, (artist, cnt) in enumerate(stats.top_artists, start=1):
             lines.append(f"{idx}. {html.escape(artist)} — <b>{cnt}</b>")
+    if stats.top_tracks:
+        lines.append("\n🔁 <b>Самые частые треки:</b>")
+        for idx, (name, cnt) in enumerate(stats.top_tracks[:3], start=1):
+            lines.append(f"{idx}. {html.escape(name)} — <b>{cnt}</b>")
     return "\n".join(lines)
+
+
+def _build_stats_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📤 Поделиться профилем", callback_data="stats:share"),
+                InlineKeyboardButton(text="💘 Совместимость", callback_data="hub:match"),
+            ],
+            [
+                InlineKeyboardButton(text="🌊 Моя Волна", callback_data="hub:wave"),
+                InlineKeyboardButton(text="👥 Пригласить", callback_data="hub:ref"),
+            ],
+            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="hub:home")],
+        ]
+    )
 
 
 @router.message(Command("stats"))
@@ -751,14 +960,7 @@ async def cmd_stats(message: Message, storage: Storage) -> None:
     stats = await storage.get_user_stats(user_id)
     sent = await message.answer(
         _format_stats(stats),
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [
-                    InlineKeyboardButton(text="❤️ Избранное", callback_data="hub:fav"),
-                    InlineKeyboardButton(text="🏠 Главное меню", callback_data="hub:home"),
-                ]
-            ]
-        ),
+        reply_markup=_build_stats_keyboard(),
     )
     await storage.track_cleanup_messages(
         message.chat.id, [message.message_id, sent.message_id], user_id=user_id
@@ -774,14 +976,7 @@ async def cb_hub_stats(callback: CallbackQuery, storage: Storage) -> None:
     try:
         await callback.message.edit_text(
             _format_stats(stats),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(text="❤️ Избранное", callback_data="hub:fav"),
-                        InlineKeyboardButton(text="🏠 Главное меню", callback_data="hub:home"),
-                    ]
-                ]
-            ),
+            reply_markup=_build_stats_keyboard(),
         )
     except TelegramBadRequest:
         pass

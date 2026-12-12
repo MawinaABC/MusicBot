@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from src.models import (
     CHART_GENRES,
     FX_PRESETS,
+    MOOD_MIXES,
     SEARCH_FILTERS,
+    WAVE_MODES,
     Playlist,
     Track,
     format_duration,
@@ -35,12 +39,20 @@ def build_main_hub_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="🌊 Моя Волна", callback_data="hub:wave"),
         ],
         [
+            InlineKeyboardButton(text="🎭 Настроения", callback_data="hub:mood"),
+            InlineKeyboardButton(text="📝 По словам", callback_data="lyr:ask"),
+        ],
+        [
             InlineKeyboardButton(text="❤️ Избранное", callback_data="hub:fav"),
             InlineKeyboardButton(text="📂 Плейлисты", callback_data="hub:pl"),
         ],
         [
             InlineKeyboardButton(text="🕘 Недавние", callback_data="hub:hist"),
             InlineKeyboardButton(text="📊 Статистика", callback_data="hub:stats"),
+        ],
+        [
+            InlineKeyboardButton(text="💘 Совместимость", callback_data="hub:match"),
+            InlineKeyboardButton(text="👥 Пригласить", callback_data="hub:ref"),
         ],
         [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data="hub:set"),
@@ -57,6 +69,21 @@ def build_main_hub_keyboard(is_admin: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def build_moods_keyboard() -> InlineKeyboardMarkup:
+    """Curated mood and activity radio selector."""
+    rows: list[list[InlineKeyboardButton]] = []
+    pair: list[InlineKeyboardButton] = []
+    for slug, label, _queries in MOOD_MIXES:
+        pair.append(InlineKeyboardButton(text=label, callback_data=f"mood:go:{slug}"))
+        if len(pair) == 2:
+            rows.append(pair)
+            pair = []
+    if pair:
+        rows.append(pair)
+    rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="hub:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def build_search_keyboard(
     sid: str,
     tracks: list[Track],
@@ -70,6 +97,8 @@ def build_search_keyboard(
     show_filters: bool = True,
     allow_batch: bool = False,
     quick_download: bool = True,
+    wave_mode: str | None = None,
+    mood_slug: str | None = None,
 ) -> InlineKeyboardMarkup:
     _ = (provider, default_quality, cached_keys, quick_download)
     total_pages = max(1, (len(tracks) + page_size - 1) // page_size)
@@ -116,6 +145,28 @@ def build_search_keyboard(
             nav_row.append(InlineKeyboardButton(text="·", callback_data="noop"))
         rows.append(nav_row)
 
+    if wave_mode:
+        w_btns = [
+            InlineKeyboardButton(
+                text=(f"• {lbl}" if mk == wave_mode else lbl),
+                callback_data=f"wav:{mk}",
+            )
+            for mk, lbl in WAVE_MODES
+        ]
+        rows.append(w_btns[:2])
+        rows.append(w_btns[2:])
+        rows.append(
+            [InlineKeyboardButton(text="🔄 Обновить волну", callback_data=f"wav:{wave_mode}")]
+        )
+
+    if mood_slug:
+        rows.append(
+            [
+                InlineKeyboardButton(text="🔄 Обновить микс", callback_data=f"mood:ref:{mood_slug}"),
+                InlineKeyboardButton(text="🎭 Настроения", callback_data="hub:mood"),
+            ]
+        )
+
     if show_filters:
         filter_row: list[InlineKeyboardButton] = []
         for f_key, f_label in SEARCH_FILTERS:
@@ -134,9 +185,13 @@ def build_search_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"📦 Скачать страницу ({end - start} тр.)",
+                    text=f"📦 Скачать стр. ({end - start})",
                     callback_data=f"dlall:{sid}:{page}",
-                )
+                ),
+                InlineKeyboardButton(
+                    text="💾 В плейлист",
+                    callback_data=f"pl:save:{sid}",
+                ),
             ]
         )
 
@@ -160,8 +215,27 @@ def build_audio_action_keyboard(
     track_key: str,
     is_fav: bool = False,
     has_artist: bool = True,
+    bot_username: str | None = None,
 ) -> InlineKeyboardMarkup:
-    """Clean two-row mobile-friendly action bar attached to sent audio messages."""
+    """Clean mobile-friendly action bar attached to sent audio messages."""
+    clean_bot = (bot_username or "").strip().lstrip("@")
+    if clean_bot:
+        # Group-chat viral bar: lets any group member jump straight into the bot
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🎚 Эффекты / Текст",
+                        url=f"https://t.me/{clean_bot}?start=dl_{track_key}",
+                    ),
+                    InlineKeyboardButton(
+                        text="🔎 Найти свою песню",
+                        url=f"https://t.me/{clean_bot}?start=grp",
+                    ),
+                ]
+            ]
+        )
+
     row1: list[InlineKeyboardButton] = [
         InlineKeyboardButton(
             text="💔 Убрать" if is_fav else "❤️ В избранное",
@@ -194,7 +268,13 @@ def build_audio_action_keyboard(
             callback_data=f"fxm:{track_key}",
         ),
     ]
-    return InlineKeyboardMarkup(inline_keyboard=[row1, row2])
+    row3: list[InlineKeyboardButton] = [
+        InlineKeyboardButton(
+            text="📤 Отправить другу",
+            callback_data=f"shr:t:{track_key}",
+        )
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=[row1, row2, row3])
 
 
 def build_settings_keyboard(
@@ -202,10 +282,13 @@ def build_settings_keyboard(
     page: int = 0,
     auto_clean: bool = True,
     show_track_actions: bool = True,
+    hide_branding: bool = False,
+    can_hide_branding: bool = False,
 ) -> InlineKeyboardMarkup:
     """Clean settings keyboard without geeky bitrate or mode pickers."""
     suffix = f":{sid}:{page}" if sid else ""
     ab_state = "ВКЛ" if show_track_actions else "ВЫКЛ"
+    br_state = "ВЫКЛ" if hide_branding else "ВКЛ"
 
     rows: list[list[InlineKeyboardButton]] = [
         [
@@ -218,6 +301,16 @@ def build_settings_keyboard(
             InlineKeyboardButton(
                 text=f"🎛 Кнопки под треками: {ab_state}",
                 callback_data=f"set:ab{suffix}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=(
+                    f"🏷 Подпись бота на треках: {br_state}"
+                    if can_hide_branding
+                    else "👥 Пригласить друзей (бонусы)"
+                ),
+                callback_data=f"set:br{suffix}" if can_hide_branding else "hub:ref",
             )
         ],
         [
@@ -285,7 +378,16 @@ def build_fx_studio_keyboard(
                 InlineKeyboardButton(text=_lbl("8d"), callback_data=f"fx:{track_key}:8d"),
             ],
             [
+                InlineKeyboardButton(text=_lbl("vocal_remove"), callback_data=f"fx:{track_key}:vocal_remove"),
+                InlineKeyboardButton(text=_lbl("concert"), callback_data=f"fx:{track_key}:concert"),
+            ],
+            [
+                InlineKeyboardButton(text=_lbl("lofi"), callback_data=f"fx:{track_key}:lofi"),
+                InlineKeyboardButton(text=_lbl("car"), callback_data=f"fx:{track_key}:car"),
+            ],
+            [
                 InlineKeyboardButton(text=_lbl("voice"), callback_data=f"fx:{track_key}:voice"),
+                InlineKeyboardButton(text=_lbl("circle"), callback_data=f"fx:{track_key}:circle"),
             ],
             [
                 InlineKeyboardButton(text="✂️ 0:00–0:30", callback_data=f"fx:{track_key}:trim30"),
@@ -340,7 +442,12 @@ def build_favorites_keyboard(
         rows.append(
             [
                 InlineKeyboardButton(text="▶️ Отправить все", callback_data="fav:all"),
-                InlineKeyboardButton(text="🔀 Случайный", callback_data="fav:rnd"),
+                InlineKeyboardButton(text="🔀 Вперемешку", callback_data="fav:shf"),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(text="🎲 Случайный", callback_data="fav:rnd"),
                 InlineKeyboardButton(text="🌊 Моя Волна", callback_data="hub:wave"),
             ]
         )
@@ -442,14 +549,21 @@ def build_playlist_detail_keyboard(
             ]
         )
 
-    ctrl: list[InlineKeyboardButton] = []
     if tracks:
-        ctrl.append(
-            InlineKeyboardButton(text="▶️ Отправить все", callback_data=f"pl:all:{playlist.id}")
+        rows.append(
+            [
+                InlineKeyboardButton(text="▶️ Отправить все", callback_data=f"pl:all:{playlist.id}"),
+                InlineKeyboardButton(text="🔀 Перемешать", callback_data=f"pl:shf:{playlist.id}"),
+            ]
         )
+
+    ctrl: list[InlineKeyboardButton] = []
     if is_owner:
         ctrl.append(
             InlineKeyboardButton(text="🔗 Поделиться", callback_data=f"pl:sh:{playlist.id}")
+        )
+        ctrl.append(
+            InlineKeyboardButton(text="✏️ Имя", callback_data=f"pl:ren:{playlist.id}")
         )
         ctrl.append(
             InlineKeyboardButton(text="🗑 Удалить", callback_data=f"pl:del:{playlist.id}")
@@ -468,6 +582,18 @@ def build_playlist_detail_keyboard(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_playlist_share_keyboard(link: str, playlist_name: str) -> InlineKeyboardMarkup:
+    """One-tap Telegram forward button for a shared playlist link."""
+    share_text = f"Послушай мой плейлист «{playlist_name}»!"
+    tg_share = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote(share_text, safe='')}"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📤 Отправить другу", url=tg_share)],
+            [InlineKeyboardButton(text="🗑 Закрыть", callback_data="close")],
+        ]
+    )
 
 
 def build_charts_keyboard(
@@ -603,25 +729,54 @@ def build_history_keyboard(
 
 
 def build_lyrics_keyboard(
-    track_key: str, page: int, total_pages: int
+    track_key: str,
+    page: int,
+    total_pages: int,
+    has_synced: bool = False,
+    synced_mode: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     if total_pages > 1:
+        mode_flag = "1" if synced_mode else "0"
         rows.append(
             [
                 InlineKeyboardButton(
                     text="⬅️" if page > 0 else "·",
-                    callback_data=f"lyr:p:{track_key}:{page - 1}" if page > 0 else "noop",
+                    callback_data=f"lyr:p:{track_key}:{page - 1}:{mode_flag}" if page > 0 else "noop",
                 ),
                 InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"),
                 InlineKeyboardButton(
                     text="➡️" if page < total_pages - 1 else "·",
-                    callback_data=f"lyr:p:{track_key}:{page + 1}" if page < total_pages - 1 else "noop",
+                    callback_data=f"lyr:p:{track_key}:{page + 1}:{mode_flag}" if page < total_pages - 1 else "noop",
                 ),
             ]
         )
-    rows.append([InlineKeyboardButton(text="🗑 Закрыть", callback_data="close")])
+    bottom: list[InlineKeyboardButton] = []
+    if has_synced:
+        if synced_mode:
+            bottom.append(
+                InlineKeyboardButton(text="📄 Обычный текст", callback_data=f"lyr:p:{track_key}:0:0")
+            )
+        else:
+            bottom.append(
+                InlineKeyboardButton(text="⏱ С таймкодами", callback_data=f"lyr:p:{track_key}:0:1")
+            )
+    bottom.append(InlineKeyboardButton(text="🗑 Закрыть", callback_data="close"))
+    rows.append(bottom)
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_media_extract_keyboard(extract_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎵 Извлечь звук из видео",
+                    callback_data=f"vext:{extract_id}",
+                )
+            ]
+        ]
+    )
 
 
 def build_stop_batch_keyboard(job_id: str) -> InlineKeyboardMarkup:
@@ -632,13 +787,25 @@ def build_stop_batch_keyboard(job_id: str) -> InlineKeyboardMarkup:
     )
 
 
-def build_admin_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:ref"),
-                InlineKeyboardButton(text="☁️ Синхронизировать", callback_data="adm:sync"),
-            ],
-            [InlineKeyboardButton(text="🏠 Главное меню", callback_data="hub:home")],
-        ]
-    )
+def build_admin_keyboard(show_back: bool = False, show_autopost_btn: bool = False) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="adm:ref"),
+            InlineKeyboardButton(text="🔥 Топ треков", callback_data="adm:top"),
+        ],
+        [
+            InlineKeyboardButton(text="📈 Рост и источники", callback_data="adm:growth"),
+            InlineKeyboardButton(text="☁️ Синхронизировать", callback_data="adm:sync"),
+        ],
+        [
+            InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:bc"),
+        ],
+    ]
+    if show_autopost_btn:
+        rows.append(
+            [InlineKeyboardButton(text="🚀 Пост в канал сейчас", callback_data="adm:post_now")]
+        )
+    if show_back:
+        rows.append([InlineKeyboardButton(text="⬅️ К статистике", callback_data="adm:open")])
+    rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="hub:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)

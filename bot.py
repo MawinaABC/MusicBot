@@ -13,11 +13,12 @@ from aiogram.enums import ParseMode
 from aiogram.types import BotCommand, BotCommandScopeChat
 
 from src.audio_fx import AudioFxProcessor
+from src.autopost import AutoChannelPublisher
 from src.cloud_db import create_cloud_db
-from src.config import load_settings
+from src.config import DEFAULT_BOT_USERNAME, load_settings
 from src.downloader import Downloader
 from src.ffmpeg_utils import ensure_ffmpeg
-from src.handlers import admin, discovery, fx, inline, library, search, start
+from src.handlers import admin, discovery, fx, groups, growth, inline, library, search, start
 from src.http_client import HttpClient
 from src.keep_alive import KeepAliveTask
 from src.lyrics import LyricsService
@@ -36,13 +37,17 @@ LOGGER = logging.getLogger(__name__)
 
 BOT_COMMANDS: list[BotCommand] = [
     BotCommand(command="start", description="🎧 Главное меню"),
+    BotCommand(command="play", description="⚡ Быстро скачать трек"),
     BotCommand(command="charts", description="🔥 Чарты и тренды"),
     BotCommand(command="wave", description="🌊 Моя Волна"),
+    BotCommand(command="mood", description="🎭 Музыка под настроение"),
     BotCommand(command="fav", description="❤️ Избранное"),
     BotCommand(command="playlists", description="📂 Мои плейлисты"),
+    BotCommand(command="match", description="💘 Совместимость с другом"),
+    BotCommand(command="invite", description="👥 Пригласить друзей"),
     BotCommand(command="lyrics", description="📝 Найти песню по словам"),
     BotCommand(command="history", description="🕘 Недавние треки"),
-    BotCommand(command="stats", description="📊 Моя статистика"),
+    BotCommand(command="stats", description="📊 Мой музыкальный профиль"),
     BotCommand(command="settings", description="⚙️ Настройки"),
     BotCommand(command="help", description="❓ Помощь"),
 ]
@@ -129,9 +134,9 @@ async def main() -> None:
 
     try:
         me = await bot.get_me()
-        bot_username = me.username or ""
+        bot_username = me.username or DEFAULT_BOT_USERNAME
     except Exception:  # noqa: BLE001
-        bot_username = ""
+        bot_username = DEFAULT_BOT_USERNAME
 
     try:
         await bot.set_my_commands(BOT_COMMANDS)
@@ -177,7 +182,9 @@ async def main() -> None:
 
     # Register specific routers BEFORE catch-all text search router
     dp.include_router(admin.router)
+    dp.include_router(groups.router)
     dp.include_router(start.router)
+    dp.include_router(growth.router)
     dp.include_router(library.router)
     dp.include_router(discovery.router)
     dp.include_router(fx.router)
@@ -201,6 +208,22 @@ async def main() -> None:
     warmup_task = asyncio.create_task(
         _warmup_runtime(music_service), name="runtime_warmup"
     )
+    autoposter = AutoChannelPublisher(
+        bot=bot,
+        storage=storage,
+        music_service=music_service,
+        downloader=downloader,
+        settings=settings,
+        bot_username=bot_username,
+    )
+    dp.workflow_data["autoposter"] = autoposter
+    autopost_task: asyncio.Task[None] | None = (
+        asyncio.create_task(
+            autoposter.run_forever(maint_stop), name="auto_channel_publisher"
+        )
+        if autoposter.enabled
+        else None
+    )
 
     try:
         if settings.effective_mode == "webhook":
@@ -210,6 +233,7 @@ async def main() -> None:
                 settings,
                 keep_alive=keep_alive,
                 metrics_provider=_health_metrics,
+                bot_username=bot_username,
             )
         else:
             await run_polling(
@@ -218,12 +242,14 @@ async def main() -> None:
                 settings,
                 keep_alive=keep_alive,
                 metrics_provider=_health_metrics,
+                bot_username=bot_username,
             )
     finally:
         maint_stop.set()
-        maint_task.cancel()
-        warmup_task.cancel()
-        for task in (maint_task, warmup_task):
+        bg_tasks = [t for t in (maint_task, warmup_task, autopost_task) if t is not None]
+        for task in bg_tasks:
+            task.cancel()
+        for task in bg_tasks:
             try:
                 await task
             except asyncio.CancelledError:

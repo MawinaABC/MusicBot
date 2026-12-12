@@ -27,3 +27,9 @@ services:
         value: "true"
       - key: KEEP_ALIVE_INTERVAL_SEC
         value: "600"
+      - key: AUDIO_CAPTION_BRANDING
+        value: "true"
+      - key: AUTOPOST_CHANNEL_ID
+        value: "@MawinaMusic"
+      - key: AUTOPOST_HOURS_UTC
+        value: "9,16"

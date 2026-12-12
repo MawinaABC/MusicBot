@@ -319,38 +319,46 @@ class Downloader:
         timeout = aiohttp.ClientTimeout(total=self.settings.download_timeout_sec)
         max_bytes = self.settings.max_file_size_bytes
 
-        try:
-            async with session.get(
-                signed_url, timeout=timeout, proxy=self.settings.proxy_url
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                total = int(resp.headers.get("Content-Length") or 0)
-                if total and total > max_bytes:
-                    raise TrackTooLargeError(
-                        "Трек слишком большой для отправки в Telegram."
-                    )
-                buf = bytearray()
-                async for chunk in resp.content.iter_chunked(65_536):
-                    if not chunk:
-                        continue
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
+        for attempt in range(2):
+            try:
+                async with session.get(
+                    signed_url, timeout=timeout, proxy=self.settings.proxy_url
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    if total and total > max_bytes:
                         raise TrackTooLargeError(
                             "Трек слишком большой для отправки в Telegram."
                         )
-                    if progress_cb and total > 0:
-                        progress_cb(min(0.99, len(buf) / total))
-            if len(buf) < 4096:
+                    buf = bytearray()
+                    async for chunk in resp.content.iter_chunked(65_536):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise TrackTooLargeError(
+                                "Трек слишком большой для отправки в Telegram."
+                            )
+                        if progress_cb and total > 0:
+                            progress_cb(min(0.99, len(buf) / total))
+                if len(buf) < 4096:
+                    return None
+                if progress_cb:
+                    progress_cb(1.0)
+                return bytes(buf)
+            except TrackTooLargeError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                if attempt == 0:
+                    await asyncio.sleep(0.3)
+                    continue
+                LOGGER.debug("Progressive RAM fast-path failed for %s: %s", track.key, exc)
                 return None
-            if progress_cb:
-                progress_cb(1.0)
-            return bytes(buf)
-        except TrackTooLargeError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.debug("Progressive RAM fast-path failed for %s: %s", track.key, exc)
-            return None
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Progressive RAM fast-path failed for %s: %s", track.key, exc)
+                return None
+        return None
 
     async def _remux_to_m4a(self, raw_path: Path, out_m4a: Path) -> bool:
         """Stream-copy AAC/fMP4/TS bytes into Telegram-ready M4A with zero re-encoding."""

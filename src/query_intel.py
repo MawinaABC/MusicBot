@@ -1,4 +1,4 @@
-"""Query intelligence: URL detection and RU <-> EN keyboard layout auto-correction."""
+"""Query intelligence: URL detection, RU <-> EN layout fix, phonetic transliteration & tracklists."""
 
 from __future__ import annotations
 
@@ -25,6 +25,78 @@ _RU_CONSONANT_RUN = re.compile(r"[бвгджзклмнпрстфхцчшщ]{5,}"
 _UNNATURAL_EN_RE = re.compile(r"(?:[bcdfghjklmnpqrstvwxz]j\b|irf\b|byj\b|bnt\b|zcr)", re.I)
 _UNNATURAL_RU_RE = re.compile(r"(?:уы\b|фед|цру|пщщ|тшп|йцу|шп\b)", re.I)
 
+_TRACKLIST_PREFIX_RE = re.compile(r"^\s*(?:\d{1,2}[.)\]]|[-—–•*🎵🎶▶️])\s*")
+
+# Popular international & CIS artists frequently typed phonetically in Russian or Latin
+_ARTIST_ALIASES: tuple[tuple[str, str], ...] = (
+    ("билли айлиш", "Billie Eilish"),
+    ("били айлиш", "Billie Eilish"),
+    ("викенд", "The Weeknd"),
+    ("зе викенд", "The Weeknd"),
+    ("эминем", "Eminem"),
+    ("имаджин драгонс", "Imagine Dragons"),
+    ("имэджин дрэгонс", "Imagine Dragons"),
+    ("рамштайн", "Rammstein"),
+    ("раммштайн", "Rammstein"),
+    ("депеш мод", "Depeche Mode"),
+    ("нирвана", "Nirvana"),
+    ("лану дель рей", "Lana Del Rey"),
+    ("лана дель рей", "Lana Del Rey"),
+    ("линк ин парк", "Linkin Park"),
+    ("линкин парк", "Linkin Park"),
+    ("тэйлор свифт", "Taylor Swift"),
+    ("тейлор свифт", "Taylor Swift"),
+    ("адель", "Adele"),
+    ("риана", "Rihanna"),
+    ("рианна", "Rihanna"),
+    ("дрейк", "Drake"),
+    ("канье уэст", "Kanye West"),
+    ("канье вест", "Kanye West"),
+    ("трэвис скотт", "Travis Scott"),
+    ("тревис скотт", "Travis Scott"),
+    ("пост малон", "Post Malone"),
+    ("эд ширан", "Ed Sheeran"),
+    ("бруно марс", "Bruno Mars"),
+    ("дуа липа", "Dua Lipa"),
+    ("колдплей", "Coldplay"),
+    ("металлика", "Metallica"),
+    ("квин", "Queen"),
+    ("битлз", "The Beatles"),
+    ("майкл джексон", "Michael Jackson"),
+    ("дафт панк", "Daft Punk"),
+    ("авичи", "Avicii"),
+    ("скриптонит", "Скриптонит"),
+    ("макан", "MACAN"),
+    ("мияги", "Miyagi"),
+    ("миаги", "Miyagi"),
+    ("моргенштерн", "MORGENSHTERN"),
+    ("инстасамка", "INSTASAMKA"),
+    ("фараон", "PHARAOH"),
+    ("ог буда", "OG Buda"),
+    ("кизару", "kizaru"),
+    ("биг бейби тейп", "Big Baby Tape"),
+    ("тейп", "Big Baby Tape"),
+    ("король и шут", "Король и Шут"),
+    ("киш", "Король и Шут"),
+    ("земфира", "Земфира"),
+    ("kino", "Кино"),
+    ("korol i shut", "Король и Шут"),
+    ("skriptonit", "Скриптонит"),
+    ("basta", "Баста"),
+    ("zemfira", "Земфира"),
+    ("sektor gaza", "Сектор Газа"),
+    ("lube", "Любэ"),
+    ("ruki vverh", "Руки Вверх"),
+)
+
+_RU_TO_LATIN_PHONETIC: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "yo",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
 
 def extract_first_url(text: str) -> str | None:
     """Return the first HTTP(S) URL found in text, stripped of trailing punctuation."""
@@ -32,6 +104,76 @@ def extract_first_url(text: str) -> str | None:
     if not match:
         return None
     return match.group(0).rstrip(").,]}>\"'")
+
+
+def extract_tracklist_lines(text: str, max_items: int = 12) -> list[str]:
+    """Detect a multi-line pasted tracklist (2..max_items song lines, no URLs).
+
+    Returns clean list of search queries, or empty list if input is a single query.
+    """
+    if not text or "\n" not in text:
+        return []
+    if extract_first_url(text):
+        return []
+
+    raw_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(raw_lines) < 2:
+        return []
+
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for line in raw_lines:
+        item = _TRACKLIST_PREFIX_RE.sub("", line).strip()
+        item = " ".join(item.split())
+        if len(item) < 2 or len(item) > 120:
+            continue
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(item)
+        if len(cleaned) >= max_items:
+            break
+
+    return cleaned if len(cleaned) >= 2 else []
+
+
+def transliterate_ru_to_latin(text: str) -> str:
+    """Convert Cyrillic text to clean phonetic Latin (e.g. 'эминем' -> 'eminem')."""
+    out: list[str] = []
+    for ch in text:
+        low = ch.lower()
+        mapped = _RU_TO_LATIN_PHONETIC.get(low)
+        if mapped is not None:
+            out.append(mapped.capitalize() if ch.isupper() and mapped else mapped)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def suggest_alias_or_translit(query: str) -> str | None:
+    """Map phonetic artist aliases or Cyrillic phonetic spelling to canonical query."""
+    cleaned = " ".join((query or "").strip().split())
+    if len(cleaned) < 3 or extract_first_url(cleaned):
+        return None
+
+    low = cleaned.lower()
+    for alias, canonical in _ARTIST_ALIASES:
+        if low == alias:
+            return canonical if canonical.lower() != low else None
+        if low.startswith(alias + " "):
+            rest = cleaned[len(alias) :].strip()
+            candidate = f"{canonical} {rest}".strip()
+            if candidate.lower() != low:
+                return candidate
+
+    # Fix Ed Sheeran typo in alias map safety & general phonetic fallback for Cyrillic
+    has_cyr = any("а" <= ch.lower() <= "я" or ch.lower() == "ё" for ch in cleaned)
+    has_latin = any("a" <= ch.lower() <= "z" for ch in cleaned)
+    if has_cyr and not has_latin:
+        latin = transliterate_ru_to_latin(cleaned)
+        if latin and latin.lower() != low:
+            return latin
+    return None
 
 
 def convert_en_to_ru(text: str) -> str:

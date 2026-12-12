@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import logging
+import re
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
-from src.config import Settings
+from src.config import DEFAULT_BOT_USERNAME, Settings
 from src.downloader import Downloader
 from src.handlers.delivery import cleanup_chat_messages, deliver_track
+from src.handlers.growth import notify_referrer_joined, run_taste_match_entry
 from src.keyboards import (
     build_main_hub_keyboard,
     build_playlist_detail_keyboard,
@@ -27,6 +30,44 @@ from src.storage import Storage
 LOGGER = logging.getLogger(__name__)
 
 router = Router(name="start")
+
+_REF_SUFFIX_RE = re.compile(r"^(.+)_r(\d+)$")
+
+
+def parse_start_payload(payload: str) -> tuple[str, str, int | None, str]:
+    """Parse /start deep-link payload into (kind, value, referred_by, source)."""
+    raw = (payload or "").strip()
+    if not raw:
+        return "home", "", None, "direct"
+    if raw.startswith("ref_"):
+        uid_s = raw[4:].strip()
+        ref_id = int(uid_s) if uid_s.isdigit() else None
+        return "ref", uid_s, ref_id, "ref"
+    if raw.startswith("match_"):
+        uid_s = raw[6:].strip()
+        ref_id = int(uid_s) if uid_s.isdigit() else None
+        return "match", uid_s, ref_id, "match"
+    if raw.startswith("dl_"):
+        rest = raw[3:].strip()
+        m = _REF_SUFFIX_RE.match(rest)
+        if m:
+            return "dl", m.group(1), int(m.group(2)), "track"
+        return "dl", rest, None, "track"
+    if raw.startswith("pl_"):
+        rest = raw[3:].strip()
+        m = _REF_SUFFIX_RE.match(rest)
+        if m:
+            return "pl", m.group(1), int(m.group(2)), "playlist"
+        return "pl", rest, None, "playlist"
+    if raw.startswith("ch_"):
+        return "home", raw, None, "channel"
+    if raw == "web":
+        return "home", raw, None, "web"
+    if raw == "grp":
+        return "home", raw, None, "group"
+    if raw in {"inl", "inline"}:
+        return "home", raw, None, "inline"
+    return "home", raw, None, "direct"
 
 
 def format_settings_text(user_cfg: UserSettings) -> str:
@@ -42,14 +83,14 @@ def format_settings_text(user_cfg: UserSettings) -> str:
 
 def format_hub_text(bot_username: str, user_cfg: UserSettings | None = None) -> str:
     _ = user_cfg
-    safe_user = html.escape(bot_username or "music_bot")
+    safe_user = html.escape(bot_username or DEFAULT_BOT_USERNAME)
     return (
-        "🎧 <b>Привет! Я помогу найти и скачать любую музыку.</b>\n\n"
+        "🎧 <b>Привет! Я помогу найти, скачать и обработать любую музыку.</b>\n\n"
         "Просто отправь мне:\n"
-        "• 🔎 <b>Название песни или исполнителя</b>\n"
-        "• 🔗 <b>Ссылку</b> на песню или плейлист\n"
-        "• 🎙 <b>Голосовое или кружочек</b> — узнаю, что играет\n"
-        "• 📝 <b>/lyrics строчка</b> — найду песню по словам\n\n"
+        "• 🔎 <b>Название песни или целый список треков</b> (по строчке)\n"
+        "• 🔗 <b>Ссылку</b> на трек, альбом или плейлист\n"
+        "• 🎙 <b>Голосовое, кружочек или видео</b> — узнаю песню или извлеку звук\n"
+        "• 📝 <b>Строчку из текста</b> — нажми «По словам» или <code>/lyrics</code>\n\n"
         f"💬 В любом чате с друзьями: <code>@{safe_user} название</code>"
     )
 
@@ -63,13 +104,47 @@ async def cmd_start(
     downloader: Downloader | None = None,
     music_service: MusicService | None = None,
     bot_username: str | None = None,
+    pending_inputs: PendingInputStore | None = None,
 ) -> None:
     user_id = message.from_user.id if message.from_user else 0
     payload = (command.args or "").strip()
+    kind, value, referred_by, source = parse_start_payload(payload)
 
-    # Deep-link: single track (?start=dl_<track_key>) -> instant 1-tap delivery!
-    if payload.startswith("dl_"):
-        track_key = payload[3:].strip()
+    if user_id:
+        uname = getattr(message.from_user, "username", None)
+        fname = getattr(message.from_user, "first_name", None)
+        credited, total_refs = await storage.register_user_attribution(
+            user_id=user_id,
+            referred_by=referred_by,
+            source=source,
+            username=uname,
+            first_name=fname,
+        )
+        if credited and referred_by:
+            friend_label = fname or (f"@{uname}" if uname else "Новый друг")
+            asyncio.create_task(
+                notify_referrer_joined(message.bot, referred_by, friend_label, total_refs)
+            )
+
+    # Deep-link: Taste Match (?start=match_<friend_id>)
+    if kind == "match" and value.isdigit():
+        if not bot_username:
+            me = await message.bot.get_me()
+            bot_username = me.username or DEFAULT_BOT_USERNAME
+        await run_taste_match_entry(
+            message=message,
+            user_id=user_id,
+            friend_id=int(value),
+            storage=storage,
+            settings=settings,
+            bot_username=bot_username,
+            pending_inputs=pending_inputs,
+        )
+        return
+
+    # Deep-link: single track (?start=dl_<track_key> or ?start=dl_<track_key>_r<uid>) -> instant 1-tap delivery!
+    if kind == "dl":
+        track_key = value
         track = await storage.get_track(track_key)
         if track and downloader is not None:
             await storage.track_cleanup_messages(
@@ -85,12 +160,13 @@ async def cmd_start(
                 downloader=downloader,
                 settings=settings,
                 music_service=music_service,
+                bot_username=bot_username,
             )
             return
 
-    # Deep-link: shared playlist (?start=pl_<share_code>)
-    if payload.startswith("pl_"):
-        share_code = payload[3:].strip()
+    # Deep-link: shared playlist (?start=pl_<share_code> or ?start=pl_<share_code>_r<uid>)
+    if kind == "pl":
+        share_code = value
         pl = await storage.get_playlist_by_share_code(share_code)
         if pl:
             tracks = await storage.get_playlist_tracks(pl.id)
@@ -121,7 +197,7 @@ async def cmd_start(
 
     if not bot_username:
         me = await message.bot.get_me()
-        bot_username = me.username or "music_bot"
+        bot_username = me.username or DEFAULT_BOT_USERNAME
 
     is_admin = user_id in settings.admin_ids
     sent = await message.answer(
@@ -143,7 +219,7 @@ async def cmd_menu(
     user_id = message.from_user.id if message.from_user else 0
     if not bot_username:
         me = await message.bot.get_me()
-        bot_username = me.username or "music_bot"
+        bot_username = me.username or DEFAULT_BOT_USERNAME
     is_admin = user_id in settings.admin_ids
     sent = await message.answer(
         format_hub_text(bot_username),
@@ -155,25 +231,28 @@ async def cmd_menu(
 
 
 def format_help_text(bot_username: str) -> str:
-    safe_user = html.escape(bot_username or "music_bot")
+    safe_user = html.escape(bot_username or DEFAULT_BOT_USERNAME)
     return (
         "📖 <b>Как пользоваться ботом</b>\n\n"
         "<b>🔎 Поиск музыки:</b>\n"
-        "• Просто напишите название песни или исполнителя — сразу покажу лучшие варианты.\n"
-        "• Нажмите на нужный трек — он скачается в одно касание.\n"
-        "• Вставьте ссылку на песню или плейлист — найду и пришлю треки.\n"
-        "• Отправьте <b>голосовое или кружочек</b> с играющей музыкой — узнаю, что за трек.\n"
+        "• Просто напишите название песни — покажу лучшие варианты.\n"
+        "• Отправьте <b>список песен</b> (каждую с новой строки) — соберу всё в одну подборку.\n"
+        "• Напишите <code>/play название</code> — сразу пришлю лучший трек без лишних шагов.\n"
+        "• Вставьте ссылку на трек, альбом или плейлист — найду и пришлю музыку.\n"
+        "• Отправьте <b>голосовое, кружочек или видео</b> — узнаю песню или извлеку звуковую дорожку.\n"
         "• Помните только слова? Напишите <code>/lyrics строчка из песни</code>.\n\n"
         "<b>🎛 Под каждой песней:</b>\n"
-        "❤️ Избранное · ➕ Плейлист · 👤 Автор · 📻 Похожие · 📝 Текст · 🎚 Эффекты (Slowed, ускорение, бас, 8D, голосовое, рингтон)\n\n"
+        "❤️ Избранное · ➕ Плейлист · 👤 Автор · 📻 Похожие · 📝 Текст (с таймкодами) · 🎚 Студия эффектов (Slowed, ускорение, бас, 8D, минусовка, концерт, Lo-Fi, в машину, голосовое, кружочек, рингтон)\n\n"
         "<b>Основные команды:</b>\n"
         "• /menu — главное меню\n"
+        "• /play — мгновенно скачать первый трек\n"
         "• /charts — 🔥 Чарты и тренды\n"
-        "• /wave — 🌊 Моя Волна (подборка по вашему вкусу)\n"
+        "• /wave — 🌊 Моя Волна с настройкой атмосферы\n"
+        "• /mood — 🎭 Музыка под настроение\n"
         "• /fav — ❤️ Избранное\n"
         "• /playlists — 📂 Мои плейлисты\n"
         "• /history — 🕘 Недавние треки\n"
-        "• /stats — 📊 Моя статистика\n"
+        "• /stats — 📊 Мой музыкальный профиль\n"
         "• /settings — ⚙️ Настройки\n"
         f"• <code>@{safe_user} название</code> — отправить трек в любой чат"
     )
@@ -186,7 +265,7 @@ async def cmd_help(
     user_id = message.from_user.id if message.from_user else 0
     if not bot_username:
         me = await message.bot.get_me()
-        bot_username = me.username or "music_bot"
+        bot_username = me.username or DEFAULT_BOT_USERNAME
     sent = await message.answer(format_help_text(bot_username))
     await storage.track_cleanup_messages(
         message.chat.id, [message.message_id, sent.message_id], user_id=user_id
@@ -209,12 +288,17 @@ async def cmd_quality(
     message: Message, storage: Storage, settings: Settings
 ) -> None:
     user_id = message.from_user.id if message.from_user else 0
-    user_cfg = await storage.get_user_settings(user_id, TARGET_QUALITY)
+    user_cfg, refs = await asyncio.gather(
+        storage.get_user_settings(user_id, TARGET_QUALITY),
+        storage.get_user_referrals_count(user_id),
+    )
     sent = await message.answer(
         format_settings_text(user_cfg),
         reply_markup=build_settings_keyboard(
             auto_clean=user_cfg.auto_clean,
             show_track_actions=user_cfg.show_track_actions,
+            hide_branding=user_cfg.hide_branding,
+            can_hide_branding=refs >= 5,
         ),
     )
     await storage.track_cleanup_messages(
@@ -313,7 +397,7 @@ async def cb_hub_home(
     is_admin = callback.from_user.id in settings.admin_ids
     try:
         await callback.message.edit_text(
-            format_hub_text(bot_username or "music_bot"),
+            format_hub_text(bot_username or DEFAULT_BOT_USERNAME),
             reply_markup=build_main_hub_keyboard(is_admin=is_admin),
         )
     except TelegramBadRequest:
@@ -329,13 +413,19 @@ async def cb_hub_settings(
     if not callback.message:
         await callback.answer()
         return
-    user_cfg = await storage.get_user_settings(callback.from_user.id, TARGET_QUALITY)
+    uid = callback.from_user.id
+    user_cfg, refs = await asyncio.gather(
+        storage.get_user_settings(uid, TARGET_QUALITY),
+        storage.get_user_referrals_count(uid),
+    )
     try:
         await callback.message.edit_text(
             format_settings_text(user_cfg),
             reply_markup=build_settings_keyboard(
                 auto_clean=user_cfg.auto_clean,
                 show_track_actions=user_cfg.show_track_actions,
+                hide_branding=user_cfg.hide_branding,
+                can_hide_branding=refs >= 5,
             ),
         )
     except TelegramBadRequest:
@@ -456,7 +546,9 @@ async def cb_toggle_clean_in_settings(
     )
 
 
-@router.callback_query(F.data.startswith("set:qd") | F.data.startswith("set:ab"))
+@router.callback_query(
+    F.data.startswith("set:qd") | F.data.startswith("set:ab") | F.data.startswith("set:br")
+)
 async def cb_toggle_extra_settings(
     callback: CallbackQuery, storage: Storage, settings: Settings
 ) -> None:
@@ -470,11 +562,23 @@ async def cb_toggle_extra_settings(
     page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
 
     user_id = callback.from_user.id
+    refs = await storage.get_user_referrals_count(user_id)
     if setting_kind == "ab":
         new_val = await storage.toggle_track_actions(
             user_id, default_quality=TARGET_QUALITY
         )
         toast = "🎛 Кнопки под треками ВКЛ" if new_val else "🎛 Кнопки под треками ВЫКЛ"
+    elif setting_kind == "br":
+        if refs < 5:
+            await callback.answer(
+                "Пригласите 5 друзей (/invite), чтобы отключать подпись бота!",
+                show_alert=True,
+            )
+            return
+        hidden = await storage.toggle_hide_branding(
+            user_id, default_quality=TARGET_QUALITY
+        )
+        toast = "🏷 Подпись бота скрыта" if hidden else "🏷 Подпись бота включена"
     else:
         toast = "✨ Скачивание всегда в одно касание"
 
@@ -487,6 +591,8 @@ async def cb_toggle_extra_settings(
                 page=page,
                 auto_clean=user_cfg.auto_clean,
                 show_track_actions=user_cfg.show_track_actions,
+                hide_branding=user_cfg.hide_branding,
+                can_hide_branding=refs >= 5,
             ),
         )
     except TelegramBadRequest:

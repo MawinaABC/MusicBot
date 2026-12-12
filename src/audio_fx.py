@@ -1,4 +1,4 @@
-"""Audio FX Studio: Slowed+Reverb, Nightcore, Bass Boost, 8D, Voice OGG, and Ringtone Trim."""
+"""Audio FX Studio: Slowed+Reverb, Sped Up, Bass, 8D, Karaoke, Concert, Lo-Fi, Car, Voice, Video Note & Trim."""
 
 from __future__ import annotations
 
@@ -25,6 +25,10 @@ _FX_FILTERS: dict[str, str] = {
     "nightcore": "asetrate=44100*1.20,aresample=44100",
     "bass": "equalizer=f=60:width_type=h:width=80:g=7,equalizer=f=120:width_type=h:width=100:g=4,alimiter=limit=0.95",
     "8d": "apulsator=hz=0.125:amount=0.85,aecho=0.8:0.85:40:0.25",
+    "vocal_remove": "stereotools=mlev=0.015625:slev=1.0,equalizer=f=80:width_type=h:width=90:g=4,alimiter=limit=0.95",
+    "concert": "extrastereo=m=1.45,aecho=0.8:0.88:55|110:0.35|0.25,equalizer=f=100:width_type=h:width=120:g=3,alimiter=limit=0.95",
+    "lofi": "asetrate=44100*0.96,aresample=44100,lowpass=f=4200,highpass=f=90,equalizer=f=220:width_type=h:width=180:g=3,aecho=0.85:0.8:30:0.18",
+    "car": "equalizer=f=55:width_type=h:width=65:g=6,equalizer=f=110:width_type=h:width=90:g=3.5,equalizer=f=8000:width_type=h:width=3000:g=2.5,dynaudnorm=f=150:g=15,alimiter=limit=0.95",
 }
 
 _TIME_TOKEN_RE = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2})(?::(\d{2}))?$")
@@ -43,6 +47,7 @@ class FxResult:
     fx_label: str
     thumbnail_bytes: bytes | None
     temp_dir: Path
+    is_video_note: bool = False
 
 
 def _parse_single_timestamp(token: str) -> int | None:
@@ -82,11 +87,73 @@ def parse_trim_range(text: str, max_duration: int = 0) -> tuple[int, int] | None
 
 
 class AudioFxProcessor:
-    """Single-pass FFmpeg audio effects engine guarded by Semaphore(1) for Render 0.1 vCPU."""
+    """Single-pass FFmpeg audio effects engine guarded by Semaphore(1) for low-CPU servers."""
 
     def __init__(self, downloader: Downloader) -> None:
         self.downloader = downloader
         self._fx_semaphore = asyncio.Semaphore(1)
+
+    async def extract_audio_from_media(
+        self,
+        src_path: Path,
+        title: str = "Аудио из видео",
+        artist: str = "Извлечённый звук",
+    ) -> FxResult:
+        """Extract clean 320k MP3 audio from an uploaded video, video note, or voice message."""
+        out_dir = Path(tempfile.mkdtemp(prefix="musicbot_extract_"))
+        try:
+            ffmpeg_bin = get_ffmpeg_bin()
+            safe_stem = sanitize_filename(title or "audio_extract")
+            out_path = out_dir / f"{safe_stem}.mp3"
+
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(src_path),
+                "-vn",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                f"{TARGET_QUALITY}k",
+                "-compression_level",
+                "9",
+                str(out_path),
+            ]
+            async with self._fx_semaphore:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _out, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+
+            if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size < 1024:
+                err = stderr.decode("utf-8", errors="replace").strip()
+                LOGGER.warning("Media audio extraction failed: %s", err)
+                raise DownloadError("В этом видео нет звуковой дорожки или не удалось её извлечь.")
+
+            await asyncio.to_thread(tag_audio_file, out_path, title, artist, None, None)
+            duration = await get_audio_duration(out_path)
+            return FxResult(
+                file_path=out_path,
+                filename=out_path.name,
+                title=title,
+                artist=artist,
+                duration=duration,
+                file_size=out_path.stat().st_size,
+                is_voice=False,
+                fx_key="extract",
+                fx_label="Из видео",
+                thumbnail_bytes=None,
+                temp_dir=out_dir,
+            )
+        except Exception:
+            shutil.rmtree(out_dir, ignore_errors=True)
+            raise
 
     async def process_file(
         self,
@@ -97,9 +164,10 @@ class AudioFxProcessor:
         thumbnail_bytes: bytes | None = None,
         trim_range: tuple[int, int] | None = None,
     ) -> FxResult:
-        """Apply an FX preset or trim to an already-downloaded local audio file."""
+        """Apply an FX preset, video note render, or trim to a local audio file."""
         ffmpeg_bin = get_ffmpeg_bin()
         is_voice = fx_preset == "voice"
+        is_video_note = fx_preset == "circle"
         safe_stem = sanitize_filename(f"{track.artist} - {track.title}")
 
         cmd: list[str] = [
@@ -110,7 +178,62 @@ class AudioFxProcessor:
             "error",
         ]
 
-        if fx_preset in {"trim30", "trimmid", "trim"}:
+        if is_video_note:
+            src_dur = track.duration or await get_audio_duration(src_path)
+            if src_dur > 40:
+                start_s = max(0, (src_dur // 2) - 15)
+                clip_len = min(30, max(5, src_dur - start_s))
+            else:
+                start_s = 0
+                clip_len = max(3, min(30, src_dur or 30))
+
+            fade_dur = min(1.0, clip_len / 6.0)
+            fade_out_st = max(0.0, clip_len - fade_dur)
+            af = f"afade=t=in:st=0:d={fade_dur:.2f},afade=t=out:st={fade_out_st:.2f}:d={fade_dur:.2f}"
+
+            fx_label = "Видеокружочек"
+            fx_key = "circle"
+            out_path = out_dir / f"{safe_stem}_circle.mp4"
+
+            cover_path = out_dir / "_cover.jpg"
+            has_cover = bool(thumbnail_bytes and len(thumbnail_bytes) > 64)
+            if has_cover and thumbnail_bytes is not None:
+                await asyncio.to_thread(cover_path.write_bytes, thumbnail_bytes)
+                cmd.extend(["-loop", "1", "-framerate", "1", "-i", str(cover_path)])
+            else:
+                cmd.extend(["-f", "lavfi", "-i", f"color=c=0x161822:s=360x360:r=1:d={clip_len}"])
+
+            cmd.extend(
+                [
+                    "-ss",
+                    str(start_s),
+                    "-t",
+                    str(clip_len),
+                    "-i",
+                    str(src_path),
+                    "-vf",
+                    "scale=360:360:force_original_aspect_ratio=increase,crop=360:360,format=yuv420p",
+                    "-af",
+                    af,
+                    "-c:v",
+                    "libx264",
+                    "-tune",
+                    "stillimage",
+                    "-preset",
+                    "ultrafast",
+                    "-r",
+                    "1",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            )
+        elif fx_preset in {"trim30", "trimmid", "trim"}:
             src_dur = track.duration or await get_audio_duration(src_path)
             if fx_preset == "trim30":
                 start_s, end_s = 0, min(30, src_dur) if src_dur > 5 else 30
@@ -208,7 +331,7 @@ class AudioFxProcessor:
             raise DownloadError("Не удалось обработать трек.")
 
         fx_title = f"{track.title} ({fx_label})"
-        if not is_voice:
+        if not is_voice and not is_video_note:
             await asyncio.to_thread(
                 tag_audio_file,
                 out_path,
@@ -233,6 +356,7 @@ class AudioFxProcessor:
             fx_label=fx_label,
             thumbnail_bytes=thumbnail_bytes,
             temp_dir=out_dir,
+            is_video_note=is_video_note,
         )
 
     async def render_track_fx(
