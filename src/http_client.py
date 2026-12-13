@@ -2,7 +2,24 @@
 
 from __future__ import annotations
 
+import ssl
+
 import aiohttp
+
+try:
+    import certifi as _certifi
+except ImportError:  # pragma: no cover - optional fallback
+    _certifi = None
+
+
+def _build_ssl_context() -> ssl.SSLContext | bool:
+    """Use certifi CA bundle when available so Spotify/HTTPS verify cleanly on Windows & Linux."""
+    if _certifi is not None:
+        try:
+            return ssl.create_default_context(cafile=_certifi.where())
+        except Exception:  # noqa: BLE001
+            return True
+    return True
 
 DEFAULT_HEADERS: dict[str, str] = {
     "User-Agent": (
@@ -28,6 +45,7 @@ class HttpClient:
                 limit_per_host=20,
                 ttl_dns_cache=600,
                 keepalive_timeout=60,
+                ssl=_build_ssl_context(),
             )
             timeout = aiohttp.ClientTimeout(total=30)
             self._session = aiohttp.ClientSession(

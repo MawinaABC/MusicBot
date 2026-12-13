@@ -80,6 +80,17 @@ def _parse_optional_int(value: str | None) -> int | None:
         return None
 
 
+def _parse_str_tuple(value: str | None) -> tuple[str, ...]:
+    if value is None or not value.strip():
+        return ()
+    out: list[str] = []
+    for raw in value.replace(";", ",").replace("\n", ",").split(","):
+        cleaned = raw.strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return tuple(out)
+
+
 def _materialize_cookies_from_b64(b64_value: str) -> str | None:
     cleaned = b64_value.strip()
     if not cleaned:
@@ -125,6 +136,7 @@ class Settings:
     audio_caption_branding: bool = True
     autopost_channel_id: str | None = DEFAULT_AUTOPOST_CHANNEL
     autopost_hours_utc: tuple[int, ...] = (9, 16)
+    autopost_spotify_playlists: tuple[str, ...] = ()
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -247,5 +259,8 @@ def load_settings(require_token: bool = True) -> Settings:
         ),
         autopost_hours_utc=_parse_hours_tuple(
             os.getenv("AUTOPOST_HOURS_UTC"), default=(9, 16)
+        ),
+        autopost_spotify_playlists=_parse_str_tuple(
+            os.getenv("AUTOPOST_SPOTIFY_PLAYLISTS")
         ),
     )

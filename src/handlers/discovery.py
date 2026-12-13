@@ -92,7 +92,7 @@ async def _render_charts(
 
     kind_title = {
         "top": "🔥 Популярное сейчас",
-        "trending": "🚀 В тренде",
+        "trending": "🚀 Новинки и тренды",
         "bot": "🏆 Выбор слушателей",
     }.get(kind, "🔥 Чарты")
     genre_label = CHART_GENRE_MAP.get(genre_slug, ("🌍 Все", ""))[0]

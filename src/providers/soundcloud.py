@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import re
+import unicodedata
 from typing import TYPE_CHECKING, Any
 
 import yt_dlp
@@ -193,13 +194,16 @@ def count_unwanted_modifiers(
     exempt_keys: frozenset[str] = frozenset(),
 ) -> int:
     """Count unwanted modifier categories present in title/uploader unless requested in query."""
+    norm_q = unicodedata.normalize("NFKC", query or "")
+    norm_t = unicodedata.normalize("NFKC", title or "")
+    norm_u = unicodedata.normalize("NFKC", uploader or "")
     count = 0
     for key, target_re, query_exempt_re, check_uploader in _UNWANTED_MODIFIER_RULES:
         if key in exempt_keys:
             continue
-        if query_exempt_re.search(query):
+        if query_exempt_re.search(norm_q):
             continue
-        if target_re.search(title) or (check_uploader and uploader and target_re.search(uploader)):
+        if target_re.search(norm_t) or (check_uploader and norm_u and target_re.search(norm_u)):
             count += 1
     return count
 

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+if TYPE_CHECKING:
+    from src.curated_charts import CuratedPlaylistSpec
 
 from src.models import (
     CHART_GENRES,
@@ -803,9 +807,102 @@ def build_admin_keyboard(show_back: bool = False, show_autopost_btn: bool = Fals
     ]
     if show_autopost_btn:
         rows.append(
-            [InlineKeyboardButton(text="🚀 Пост в канал сейчас", callback_data="adm:post_now")]
+            [
+                InlineKeyboardButton(text="📡 Канал и автопост", callback_data="adm:ap"),
+                InlineKeyboardButton(text="🚀 Пост сейчас", callback_data="adm:post_now"),
+            ]
         )
     if show_back:
         rows.append([InlineKeyboardButton(text="⬅️ К статистике", callback_data="adm:open")])
     rows.append([InlineKeyboardButton(text="🏠 Главное меню", callback_data="hub:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_admin_autopost_keyboard(skipped_count: int = 0) -> InlineKeyboardMarkup:
+    """Admin channel autopost control panel keyboard."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="👀 Превью следующего", callback_data="adm:ap_prev"),
+            InlineKeyboardButton(text="🚀 Пост сейчас", callback_data="adm:post_now"),
+        ],
+        [
+            InlineKeyboardButton(text="📋 Плейлисты Spotify", callback_data="adm:ap_pls"),
+        ],
+    ]
+    if skipped_count > 0:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🧹 Сбросить пропуски ({skipped_count})",
+                    callback_data="adm:ap_clrskip",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="⬅️ К статистике", callback_data="adm:open"),
+            InlineKeyboardButton(text="🏠 Меню", callback_data="hub:home"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_admin_autopost_preview_keyboard() -> InlineKeyboardMarkup:
+    """Action bar for admin channel post preview (publish exact track or skip to next)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Опубликовать", callback_data="adm:ap_pub"),
+                InlineKeyboardButton(text="⏭ Пропустить и другой", callback_data="adm:ap_skip"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Назад к каналу", callback_data="adm:ap"),
+            ],
+        ]
+    )
+
+
+def build_admin_playlists_keyboard(
+    playlists: list[CuratedPlaylistSpec], is_custom: bool = False
+) -> InlineKeyboardMarkup:
+    """Admin playlist priority manager (add Spotify URL, remove entry, or reset defaults)."""
+    rows: list[list[InlineKeyboardButton]] = []
+    can_remove = len(playlists) > 1
+    for idx, pl in enumerate(playlists[:10]):
+        if can_remove:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"✖️ {idx + 1}. {_truncate(pl.label, 30)}",
+                        callback_data=f"adm:ap_rm:{idx}",
+                    )
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"1. {_truncate(pl.label, 34)}",
+                        callback_data="noop",
+                    )
+                ]
+            )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="➕ Добавить плейлист Spotify",
+                callback_data="adm:ap_add",
+            )
+        ]
+    )
+    if is_custom:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="♻️ Сбросить по умолчанию",
+                    callback_data="adm:ap_rst",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ Назад к каналу", callback_data="adm:ap")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

@@ -8,6 +8,7 @@ import random
 from typing import Any
 
 from src.cache import SingleFlight, TTLCache
+from src.curated_charts import CuratedChartsService, filter_quality_sc_tracks
 from src.http_client import HttpClient
 from src.link_resolver import LinkResolver, detect_music_platform
 from src.models import (
@@ -54,6 +55,11 @@ class MusicService:
             api_client=self.sc_api,
         )
         self.link_resolver = LinkResolver(
+            http_client=self.http_client,
+            sc_api=self.sc_api,
+            proxy_url=proxy_url,
+        )
+        self.curated_charts = CuratedChartsService(
             http_client=self.http_client,
             sc_api=self.sc_api,
             proxy_url=proxy_url,
@@ -371,30 +377,41 @@ class MusicService:
     async def get_charts(
         self, kind: str = "top", genre_slug: str = "all", limit: int = 24
     ) -> list[Track]:
-        """Fetch live SoundCloud charts by kind ('top'|'trending') and genre."""
+        """Fetch curated Spotify charts verified on SoundCloud (with safe SC fallback)."""
         if kind == "bot":
             return await self.storage.get_top_bot_tracks(limit=limit)
 
         cache_key = (kind, genre_slug)
         hit, cached = self._charts_cache.get(cache_key)
         if hit and cached:
-            return list(cached)
+            return list(cached)[:limit]
 
-        _label, urn = CHART_GENRE_MAP.get(
-            genre_slug, ("🌍 Все", "soundcloud:genres:all-music")
-        )
         tracks: list[Track] = []
+        # 1. Primary: Official Spotify editorial charts strictly verified on SoundCloud
         try:
-            entries = await self.sc_api.get_charts(kind=kind, genre=urn, limit=limit)
-            tracks = [
-                tr
-                for e in entries
-                if (tr := entry_to_track(e, query="", provider_name="soundcloud")) is not None
-            ]
+            tracks = await self.curated_charts.get_chart_tracks(
+                kind=kind, genre_slug=genre_slug, limit=limit
+            )
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("SoundCloud charts failed (%s/%s): %s", kind, genre_slug, exc)
+            LOGGER.warning("Curated Spotify charts failed (%s/%s): %s", kind, genre_slug, exc)
 
-        # Fallback if SoundCloud charts endpoint returns empty
+        # 2. Fallback: SoundCloud charts filtered with strict anti-junk rules
+        if not tracks:
+            _label, urn = CHART_GENRE_MAP.get(
+                genre_slug, ("🌍 Все", "soundcloud:genres:all-music")
+            )
+            try:
+                entries = await self.sc_api.get_charts(kind=kind, genre=urn, limit=limit)
+                raw_tracks = [
+                    tr
+                    for e in entries
+                    if (tr := entry_to_track(e, query="", provider_name="soundcloud")) is not None
+                ]
+                tracks = filter_quality_sc_tracks(raw_tracks) or raw_tracks
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("SoundCloud charts failed (%s/%s): %s", kind, genre_slug, exc)
+
+        # 3. Last-resort search fallback
         if not tracks:
             fallback_query = {
                 "hiphop": "hip hop hits",

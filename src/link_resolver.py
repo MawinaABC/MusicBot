@@ -213,8 +213,14 @@ class LinkResolver:
                 proxy=self.proxy_url,
             ) as resp:
                 if resp.status == 200:
-                    raw = await resp.content.read(max_bytes)
-                    return raw.decode("utf-8", errors="ignore")
+                    buf = bytearray()
+                    async for chunk in resp.content.iter_chunked(32_768):
+                        if not chunk:
+                            continue
+                        buf.extend(chunk)
+                        if len(buf) >= max_bytes:
+                            break
+                    return bytes(buf[:max_bytes]).decode("utf-8", errors="ignore")
         except Exception as exc:  # noqa: BLE001
             LOGGER.debug("HTML fetch failed for %s: %s", url, exc)
         return ""
