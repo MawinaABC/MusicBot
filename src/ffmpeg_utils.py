@@ -239,6 +239,29 @@ def tag_audio_file(
         LOGGER.debug("Audio file tagging skipped for %s: %s", file_path.name, exc)
 
 
+async def communicate_with_timeout(
+    proc: asyncio.subprocess.Process,
+    timeout: float,
+    input_data: bytes | None = None,
+) -> tuple[bytes, bytes]:
+    """Run proc.communicate() with strict timeout, killing and reaping the child on timeout/cancel."""
+    try:
+        return await asyncio.wait_for(
+            proc.communicate(input=input_data), timeout=timeout
+        )
+    except BaseException:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except BaseException:
+                pass
+        raise
+
+
 async def prepare_telegram_thumbnail(image_bytes: bytes) -> bytes | None:
     """Convert arbitrary cover art (e.g. WebP/large PNG) into a <=320x320 JPEG <=200 KB."""
     if not image_bytes:
@@ -269,8 +292,8 @@ async def prepare_telegram_thumbnail(image_bytes: bytes) -> bytes | None:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _stderr = await asyncio.wait_for(
-            proc.communicate(input=image_bytes), timeout=15
+        stdout, _stderr = await communicate_with_timeout(
+            proc, timeout=15, input_data=image_bytes
         )
         if proc.returncode == 0 and stdout and len(stdout) <= 200_000:
             return stdout
@@ -298,7 +321,7 @@ async def get_audio_duration(file_path: Path) -> int:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        stdout, _stderr = await communicate_with_timeout(proc, timeout=10)
         if proc.returncode == 0 and stdout:
             return max(0, int(round(float(stdout.decode("utf-8").strip()))))
     except Exception as exc:  # noqa: BLE001
@@ -338,7 +361,7 @@ async def transcode_mp3(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+    _stdout, stderr = await communicate_with_timeout(proc, timeout=120)
     if proc.returncode != 0 or not output_path.is_file():
         err_msg = stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"FFmpeg transcode failed: {err_msg}")
@@ -374,7 +397,7 @@ async def transcode_mp3_bytes(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    stdout, stderr = await asyncio.wait_for(proc.communicate(input=data), timeout=120)
+    stdout, stderr = await communicate_with_timeout(proc, timeout=120, input_data=data)
     if proc.returncode != 0 or not stdout:
         err_msg = stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(f"FFmpeg piped transcode failed: {err_msg}")

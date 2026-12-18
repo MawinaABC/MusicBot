@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
+import logging
 import os
 import tempfile
 from dataclasses import dataclass
@@ -12,6 +14,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from src.models import TARGET_QUALITY
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_ADMIN_ID: int = 1369376658
 DEFAULT_BOT_USERNAME: str = "MusicMawinaBot"
@@ -92,13 +96,37 @@ def _parse_str_tuple(value: str | None) -> tuple[str, ...]:
 
 
 def _materialize_cookies_from_b64(b64_value: str) -> str | None:
-    cleaned = b64_value.strip()
+    cleaned = "".join(b64_value.split())
     if not cleaned:
         return None
-    raw = base64.b64decode(cleaned)
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        LOGGER.error(
+            "Invalid YTDLP_COOKIES_B64 value (expected valid base64): %s. Skipping cookies.",
+            exc,
+        )
+        return None
+    if not raw:
+        return None
+
     fd, path = tempfile.mkstemp(prefix="musicbot_cookies_", suffix=".txt")
-    with os.fdopen(fd, "wb") as handle:
-        handle.write(raw)
+    fd_closed = False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd_closed = True
+            handle.write(raw)
+    except Exception:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return path
 
 

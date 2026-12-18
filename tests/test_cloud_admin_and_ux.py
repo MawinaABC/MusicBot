@@ -418,11 +418,14 @@ class _InMemoryCloudDb(CloudDatabase):
         self.tracks: dict[str, dict[str, Any]] = {}
         self.audio_cache: dict[tuple[str, int], dict[str, Any]] = {}
         self.fp_cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self.fx_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self.settings: dict[int, dict[str, Any]] = {}
         self.favorites: dict[tuple[int, str], int] = {}
         self.playlists: dict[str, dict[str, Any]] = {}
         self.playlist_tracks: dict[tuple[str, str], dict[str, Any]] = {}
         self.downloads: list[dict[str, Any]] = []
+        self.search_history: list[dict[str, Any]] = []
+        self.group_settings: dict[int, dict[str, Any]] = {}
         self.kv: dict[str, tuple[str, int]] = {}
 
     async def init(self) -> None:
@@ -520,13 +523,83 @@ class _InMemoryCloudDb(CloudDatabase):
                 return str(fp_row["file_id"])
         return None
 
+    async def upsert_user_attribution(
+        self,
+        user_id: int,
+        referred_by: int | None,
+        source: str | None,
+        username: str | None,
+        first_name: str | None,
+        now: int,
+    ) -> None:
+        prev = self.users.get(user_id)
+        if prev:
+            prev["username"] = username or prev["username"]
+            prev["first_name"] = first_name or prev["first_name"]
+            prev["last_seen_at"] = max(prev["last_seen_at"], now)
+            if prev.get("referred_by") is None and referred_by is not None:
+                prev["referred_by"] = referred_by
+            if prev.get("source") is None and source is not None:
+                prev["source"] = source
+        else:
+            self.users[user_id] = {
+                "user_id": user_id,
+                "username": username,
+                "first_name": first_name,
+                "first_seen_at": now,
+                "last_seen_at": now,
+                "interactions_count": 1,
+                "referred_by": referred_by,
+                "source": source,
+            }
+
+    async def upsert_audio_fx_cache(
+        self, track_key: str, fx_name: str, file_id: str, file_size: int, now: int
+    ) -> None:
+        self.fx_cache[(track_key, fx_name)] = {
+            "track_key": track_key,
+            "fx_name": fx_name,
+            "file_id": file_id,
+            "file_size": file_size,
+            "created_at": now,
+        }
+
+    async def delete_audio_fx_cache(self, track_key: str, fx_name: str) -> None:
+        self.fx_cache.pop((track_key, fx_name), None)
+
+    async def record_search_query(self, user_id: int, query: str, now: int) -> None:
+        self.search_history = [
+            r
+            for r in self.search_history
+            if not (r["user_id"] == user_id and r["query"].lower() == query.lower())
+        ]
+        self.search_history.append({"user_id": user_id, "query": query, "created_at": now})
+
+    async def upsert_group_settings(self, chat_id: int, auto_links: bool, now: int) -> None:
+        self.group_settings[chat_id] = {
+            "chat_id": chat_id,
+            "auto_links": 1 if auto_links else 0,
+            "updated_at": now,
+        }
+
     async def upsert_user_settings(
-        self, user_id: int, auto_clean: bool, show_track_actions: bool, now: int
+        self,
+        user_id: int,
+        auto_clean: bool,
+        show_track_actions: bool,
+        now: int,
+        *,
+        quality: int = TARGET_QUALITY,
+        quick_download: bool = True,
+        hide_branding: bool = False,
     ) -> None:
         self.settings[user_id] = {
             "user_id": user_id,
+            "quality": quality,
             "auto_clean": 1 if auto_clean else 0,
+            "quick_download": 1 if quick_download else 0,
             "show_track_actions": 1 if show_track_actions else 0,
+            "hide_branding": 1 if hide_branding else 0,
             "updated_at": now,
         }
 
@@ -550,6 +623,9 @@ class _InMemoryCloudDb(CloudDatabase):
         }
 
     async def delete_playlist(self, share_code: str, user_id: int) -> None:
+        pl = self.playlists.get(share_code)
+        if pl is None or pl["user_id"] != user_id:
+            return
         self.playlists.pop(share_code, None)
         for k in list(self.playlist_tracks.keys()):
             if k[0] == share_code:
@@ -586,12 +662,16 @@ class _InMemoryCloudDb(CloudDatabase):
             "user_settings": list(self.settings.values()),
             "audio_cache": list(self.audio_cache.values()),
             "audio_fp_cache": list(self.fp_cache.values()),
+            "audio_fx_cache": list(self.fx_cache.values()),
             "favorites": [
                 {"user_id": u, "track_key": tk, "created_at": ts}
                 for (u, tk), ts in self.favorites.items()
             ],
             "playlists": list(self.playlists.values()),
             "playlist_tracks": list(self.playlist_tracks.values()),
+            "downloads": list(self.downloads),
+            "search_history": list(self.search_history),
+            "group_settings": list(self.group_settings.values()),
             "tracks": list(self.tracks.values()),
         }
 

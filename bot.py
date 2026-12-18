@@ -100,132 +100,140 @@ async def main() -> None:
     setup_logging()
     settings = load_settings(require_token=True)
 
-    http_client = HttpClient()
-    bot = Bot(
-        token=settings.bot_token,
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
-
-    cloud_db = create_cloud_db(settings, http_client, bot=bot)
-    storage = Storage(settings.db_path, cloud_db=cloud_db)
-    await storage.init()
-
-    music_service = MusicService(
-        storage=storage,
-        proxy_url=settings.proxy_url,
-        http_client=http_client,
-    )
-    downloader = Downloader(
-        settings=settings,
-        soundcloud=music_service.soundcloud,
-        http_client=http_client,
-        sc_api=music_service.sc_api,
-    )
-    audio_fx = AudioFxProcessor(downloader=downloader)
-    lyrics_service = LyricsService(
-        http_client=http_client, proxy_url=settings.proxy_url
-    )
-    recognizer = AudioRecognizer(enabled=settings.enable_shazam)
-    pending_inputs = PendingInputStore()
-    keep_alive = KeepAliveTask(
-        base_url=settings.keep_alive_url,
-        interval_sec=settings.keep_alive_interval_sec,
-    )
-
-    try:
-        me = await bot.get_me()
-        bot_username = me.username or DEFAULT_BOT_USERNAME
-    except Exception:  # noqa: BLE001
-        bot_username = DEFAULT_BOT_USERNAME
-
-    try:
-        await bot.set_my_commands(BOT_COMMANDS)
-    except Exception as exc:  # noqa: BLE001
-        LOGGER.warning("Failed to set Telegram bot commands menu: %s", exc)
-
-    # Expose /admin command exclusively in admin chats
-    for admin_id in settings.admin_ids:
-        try:
-            await bot.set_my_commands(
-                ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=admin_id)
-            )
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.debug("Admin command scope skipped for %s: %s", admin_id, exc)
-
-    dp = Dispatcher()
-    dp.workflow_data.update(
-        {
-            "settings": settings,
-            "storage": storage,
-            "music_service": music_service,
-            "downloader": downloader,
-            "audio_fx": audio_fx,
-            "lyrics_service": lyrics_service,
-            "recognizer": recognizer,
-            "pending_inputs": pending_inputs,
-            "bot_username": bot_username,
-        }
-    )
-
-    # Register middlewares: UserTracking (outermost, 0ms) -> ErrorGuard -> RateLimit
-    track_mw = UserTrackingMiddleware(storage=storage)
-    error_mw = ErrorGuardMiddleware()
-    rate_mw = RateLimitMiddleware()
-    dp.message.middleware(track_mw)
-    dp.message.middleware(error_mw)
-    dp.message.middleware(rate_mw)
-    dp.callback_query.middleware(track_mw)
-    dp.callback_query.middleware(error_mw)
-    dp.callback_query.middleware(rate_mw)
-    dp.inline_query.middleware(track_mw)
-    dp.inline_query.middleware(error_mw)
-
-    # Register specific routers BEFORE catch-all text search router
-    dp.include_router(admin.router)
-    dp.include_router(groups.router)
-    dp.include_router(start.router)
-    dp.include_router(growth.router)
-    dp.include_router(library.router)
-    dp.include_router(discovery.router)
-    dp.include_router(fx.router)
-    dp.include_router(inline.router)
-    dp.include_router(search.router)
-
-    async def _health_metrics() -> dict[str, Any]:
-        db_metrics = await storage.get_health_metrics()
-        return {
-            **db_metrics,
-            "active_downloads": downloader.active_downloads,
-            "sc_api_ready": music_service.sc_api.has_client_id,
-            "search_cache_size": music_service.search_cache_size,
-            "shazam_available": recognizer.is_available,
-        }
-
+    http_client: HttpClient | None = None
+    bot: Bot | None = None
+    storage: Storage | None = None
     maint_stop = asyncio.Event()
-    maint_task = asyncio.create_task(
-        _maintenance_loop(storage, maint_stop), name="sqlite_maintenance"
-    )
-    warmup_task = asyncio.create_task(
-        _warmup_runtime(music_service), name="runtime_warmup"
-    )
-    autoposter = AutoChannelPublisher(
-        bot=bot,
-        storage=storage,
-        music_service=music_service,
-        downloader=downloader,
-        settings=settings,
-        bot_username=bot_username,
-    )
-    dp.workflow_data["autoposter"] = autoposter
-    autopost_task: asyncio.Task[None] | None = (
-        asyncio.create_task(
-            autoposter.run_forever(maint_stop), name="auto_channel_publisher"
-        )
-        if autoposter.enabled
-        else None
-    )
+    maint_task: asyncio.Task[None] | None = None
+    warmup_task: asyncio.Task[None] | None = None
+    autopost_task: asyncio.Task[None] | None = None
 
     try:
+        http_client = HttpClient()
+        bot = Bot(
+            token=settings.bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+
+        cloud_db = create_cloud_db(settings, http_client, bot=bot)
+        storage = Storage(settings.db_path, cloud_db=cloud_db)
+        await storage.init()
+
+        music_service = MusicService(
+            storage=storage,
+            proxy_url=settings.proxy_url,
+            http_client=http_client,
+        )
+        downloader = Downloader(
+            settings=settings,
+            soundcloud=music_service.soundcloud,
+            http_client=http_client,
+            sc_api=music_service.sc_api,
+        )
+        audio_fx = AudioFxProcessor(downloader=downloader)
+        lyrics_service = LyricsService(
+            http_client=http_client, proxy_url=settings.proxy_url
+        )
+        recognizer = AudioRecognizer(enabled=settings.enable_shazam)
+        pending_inputs = PendingInputStore()
+        keep_alive = KeepAliveTask(
+            base_url=settings.keep_alive_url,
+            interval_sec=settings.keep_alive_interval_sec,
+        )
+
+        try:
+            me = await bot.get_me()
+            bot_username = me.username or DEFAULT_BOT_USERNAME
+        except Exception:  # noqa: BLE001
+            bot_username = DEFAULT_BOT_USERNAME
+
+        try:
+            await bot.set_my_commands(BOT_COMMANDS)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Failed to set Telegram bot commands menu: %s", exc)
+
+        # Expose /admin command exclusively in admin chats
+        for admin_id in settings.admin_ids:
+            try:
+                await bot.set_my_commands(
+                    ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=admin_id)
+                )
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Admin command scope skipped for %s: %s", admin_id, exc)
+
+        dp = Dispatcher()
+        dp.workflow_data.update(
+            {
+                "settings": settings,
+                "storage": storage,
+                "music_service": music_service,
+                "downloader": downloader,
+                "audio_fx": audio_fx,
+                "lyrics_service": lyrics_service,
+                "recognizer": recognizer,
+                "pending_inputs": pending_inputs,
+                "bot_username": bot_username,
+            }
+        )
+
+        # Register middlewares: UserTracking (outermost, 0ms) -> ErrorGuard -> RateLimit
+        track_mw = UserTrackingMiddleware(storage=storage)
+        error_mw = ErrorGuardMiddleware()
+        rate_mw = RateLimitMiddleware()
+        dp.message.middleware(track_mw)
+        dp.message.middleware(error_mw)
+        dp.message.middleware(rate_mw)
+        dp.callback_query.middleware(track_mw)
+        dp.callback_query.middleware(error_mw)
+        dp.callback_query.middleware(rate_mw)
+        dp.inline_query.middleware(track_mw)
+        dp.inline_query.middleware(error_mw)
+
+        # Register specific routers BEFORE catch-all text search router
+        dp.include_router(admin.router)
+        dp.include_router(groups.router)
+        dp.include_router(start.router)
+        dp.include_router(growth.router)
+        dp.include_router(library.router)
+        dp.include_router(discovery.router)
+        dp.include_router(fx.router)
+        dp.include_router(inline.router)
+        dp.include_router(search.router)
+
+        async def _health_metrics() -> dict[str, Any]:
+            assert storage is not None
+            db_metrics = await storage.get_health_metrics()
+            return {
+                **db_metrics,
+                "active_downloads": downloader.active_downloads,
+                "sc_api_ready": music_service.sc_api.has_client_id,
+                "search_cache_size": music_service.search_cache_size,
+                "shazam_available": recognizer.is_available,
+            }
+
+        maint_task = asyncio.create_task(
+            _maintenance_loop(storage, maint_stop), name="sqlite_maintenance"
+        )
+        warmup_task = asyncio.create_task(
+            _warmup_runtime(music_service), name="runtime_warmup"
+        )
+        autoposter = AutoChannelPublisher(
+            bot=bot,
+            storage=storage,
+            music_service=music_service,
+            downloader=downloader,
+            settings=settings,
+            bot_username=bot_username,
+        )
+        dp.workflow_data["autoposter"] = autoposter
+        autopost_task = (
+            asyncio.create_task(
+                autoposter.run_forever(maint_stop), name="auto_channel_publisher"
+            )
+            if autoposter.enabled
+            else None
+        )
+
         if settings.effective_mode == "webhook":
             await run_webhook(
                 bot,
@@ -254,11 +262,15 @@ async def main() -> None:
                 await task
             except asyncio.CancelledError:
                 pass
+        await admin.cancel_active_broadcasts()
         settings.cleanup_temp_files()
         # Close storage (and flush cloud DB sync queue) BEFORE closing shared http_client!
-        await storage.close()
-        await http_client.close()
-        await bot.session.close()
+        if storage is not None:
+            await storage.close()
+        if http_client is not None:
+            await http_client.close()
+        if bot is not None:
+            await bot.session.close()
 
 
 if __name__ == "__main__":

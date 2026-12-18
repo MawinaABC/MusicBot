@@ -152,24 +152,31 @@ async def deliver_track(
     )
 
     async def _try_send_cached(file_id: str) -> bool:
-        try:
-            await message.answer_audio(
-                audio=file_id,
-                title=track.title,
-                performer=track.artist,
-                duration=track.duration or None,
-                caption=audio_caption,
-                reply_markup=action_markup,
-            )
-            return True
-        except TelegramBadRequest as exc:
-            LOGGER.warning(
-                "Stale cached file_id for %s (%s); purging and re-downloading.",
-                track.key,
-                exc,
-            )
-            await storage.delete_cached_audio(track.key, canonical_q, track=track)
-            return False
+        for attempt in range(2):
+            try:
+                await message.answer_audio(
+                    audio=file_id,
+                    title=track.title,
+                    performer=track.artist,
+                    duration=track.duration or None,
+                    caption=audio_caption,
+                    reply_markup=action_markup,
+                )
+                return True
+            except TelegramRetryAfter as exc:
+                if attempt == 0:
+                    await asyncio.sleep(max(0.0, float(exc.retry_after)) + 0.5)
+                    continue
+                raise
+            except TelegramBadRequest as exc:
+                LOGGER.warning(
+                    "Stale cached file_id for %s (%s); purging and re-downloading.",
+                    track.key,
+                    exc,
+                )
+                await storage.delete_cached_audio(track.key, canonical_q, track=track)
+                return False
+        return False
 
     # 1. Instant cache hit check (0.05ms RAM L1 / 0.2ms SQLite)
     if prefetched_result is None:
@@ -296,7 +303,7 @@ async def deliver_track(
             try:
                 sent = await _send_fresh_audio()
             except TelegramRetryAfter as exc:
-                await asyncio.sleep(min(float(exc.retry_after) + 0.5, 12.0))
+                await asyncio.sleep(max(0.0, float(exc.retry_after)) + 0.5)
                 sent = await _send_fresh_audio()
 
             post_tasks = []
@@ -475,7 +482,7 @@ async def deliver_batch(
                 else:
                     failed_count += 1
             except TelegramRetryAfter as exc:
-                await asyncio.sleep(min(float(exc.retry_after) + 1.0, 15.0))
+                await asyncio.sleep(max(0.0, float(exc.retry_after)) + 1.0)
                 if not cancel_ev.is_set():
                     try:
                         retry_ok = await deliver_track(

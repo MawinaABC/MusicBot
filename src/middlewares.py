@@ -205,8 +205,34 @@ class RateLimitMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+async def call_with_retry_after(
+    factory: Callable[[], Awaitable[Any]],
+    *,
+    max_attempts: int = 3,
+    extra_delay_sec: float = 0.5,
+) -> Any:
+    """Retry a single Telegram API call on TelegramRetryAfter, respecting full retry_after."""
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            return await factory()
+        except TelegramRetryAfter as exc:
+            if attempt + 1 >= attempts:
+                raise
+            wait = max(0.0, float(exc.retry_after)) + max(0.0, float(extra_delay_sec))
+            LOGGER.warning(
+                "Telegram flood limit hit (retry_after=%ss); waiting %.1fs before retry %d/%d",
+                exc.retry_after,
+                wait,
+                attempt + 1,
+                attempts - 1,
+            )
+            await asyncio.sleep(wait)
+    return None
+
+
 class ErrorGuardMiddleware(BaseMiddleware):
-    """Handles TelegramRetryAfter backoff and guarantees callbacks never hang on errors."""
+    """Handles Telegram errors gracefully without replaying handlers that may have side effects."""
 
     async def __call__(
         self,
@@ -217,14 +243,20 @@ class ErrorGuardMiddleware(BaseMiddleware):
         try:
             return await handler(event, data)
         except TelegramRetryAfter as exc:
-            wait = min(float(exc.retry_after) + 0.5, 10.0)
-            LOGGER.warning("Telegram flood limit hit; retrying after %.1fs", wait)
-            await asyncio.sleep(wait)
-            try:
-                return await handler(event, data)
-            except Exception as inner_exc:  # noqa: BLE001
-                LOGGER.warning("Retry after flood wait failed: %s", inner_exc)
-                return None
+            retry_after = max(1, int(float(exc.retry_after)))
+            LOGGER.warning(
+                "Telegram flood limit hit (retry_after=%ss); skipping full handler replay.",
+                exc.retry_after,
+            )
+            if isinstance(event, CallbackQuery):
+                try:
+                    await event.answer(
+                        f"⏳ Telegram временно ограничил запросы. Повторите через {retry_after} сек.",
+                        show_alert=False,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
         except TelegramBadRequest as exc:
             msg = str(exc).lower()
             if "message is not modified" in msg or "query is too old" in msg:

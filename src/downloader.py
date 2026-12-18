@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -20,6 +21,7 @@ import yt_dlp
 
 from src.config import Settings
 from src.ffmpeg_utils import (
+    communicate_with_timeout,
     ensure_ffmpeg,
     get_audio_duration,
     get_ffmpeg_bin,
@@ -64,6 +66,15 @@ class TrackTooLongError(DownloadError):
 
 class TrackTooLargeError(DownloadError):
     """Raised when resulting audio exceeds Telegram file size limit."""
+
+
+class _DownloadCancelledError(DownloadError):
+    """Internal signal raised inside yt-dlp worker thread when download times out."""
+
+
+_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
+    {".m4a", ".mp3", ".opus", ".webm", ".ogg", ".wav", ".flac", ".aac", ".mp4", ".mkv"}
+)
 
 
 class _YtdlpLogger:
@@ -385,7 +396,7 @@ class Downloader:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            await asyncio.wait_for(proc.communicate(), timeout=30)
+            await communicate_with_timeout(proc, timeout=30)
             if proc.returncode == 0 and out_m4a.is_file() and out_m4a.stat().st_size > 2048:
                 return True
             out_m4a.unlink(missing_ok=True)
@@ -513,50 +524,56 @@ class Downloader:
                 return None, joined
 
             safe_stem = sanitize_filename(f"{track.artist} - {track.title}")
-            raw_path = out_dir / "_hls_raw.bin"
-            raw_path.write_bytes(joined)
+            hls_work_dir = out_dir / "_hls_tmp"
+            hls_work_dir.mkdir(exist_ok=True)
+            try:
+                raw_path = hls_work_dir / "_hls_raw.bin"
+                raw_path.write_bytes(joined)
 
-            if is_opus:
-                mp3_out = out_dir / f"{safe_stem}.mp3"
-                ffmpeg_bin = get_ffmpeg_bin()
-                async with self._transcode_semaphore:
-                    proc = await asyncio.create_subprocess_exec(
-                        ffmpeg_bin,
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        str(raw_path),
-                        "-vn",
-                        "-c:a",
-                        "libmp3lame",
-                        "-b:a",
-                        f"{TARGET_QUALITY}k",
-                        "-compression_level",
-                        "9",
-                        str(mp3_out),
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    await asyncio.wait_for(proc.communicate(), timeout=120)
-                raw_path.unlink(missing_ok=True)
-                if proc.returncode == 0 and mp3_out.is_file() and mp3_out.stat().st_size > 2048:
+                if is_opus:
+                    mp3_tmp = hls_work_dir / f"{safe_stem}.mp3"
+                    ffmpeg_bin = get_ffmpeg_bin()
+                    async with self._transcode_semaphore:
+                        proc = await asyncio.create_subprocess_exec(
+                            ffmpeg_bin,
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            str(raw_path),
+                            "-vn",
+                            "-c:a",
+                            "libmp3lame",
+                            "-b:a",
+                            f"{TARGET_QUALITY}k",
+                            "-compression_level",
+                            "9",
+                            str(mp3_tmp),
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        await communicate_with_timeout(proc, timeout=120)
+                    if proc.returncode == 0 and mp3_tmp.is_file() and mp3_tmp.stat().st_size > 2048:
+                        mp3_out = out_dir / f"{safe_stem}.mp3"
+                        shutil.move(str(mp3_tmp), str(mp3_out))
+                        if progress_cb:
+                            progress_cb(1.0)
+                        return mp3_out, None
+                    return None, None
+
+                # AAC / fMP4 / MPEG-TS -> lossless stream-copy remux to M4A (~40ms)
+                m4a_tmp = hls_work_dir / f"{safe_stem}.m4a"
+                ok = await self._remux_to_m4a(raw_path, m4a_tmp)
+                if ok and m4a_tmp.is_file():
+                    m4a_out = out_dir / f"{safe_stem}.m4a"
+                    shutil.move(str(m4a_tmp), str(m4a_out))
                     if progress_cb:
                         progress_cb(1.0)
-                    return mp3_out, None
-                mp3_out.unlink(missing_ok=True)
+                    return m4a_out, None
                 return None, None
-
-            # AAC / fMP4 / MPEG-TS -> lossless stream-copy remux to M4A (~40ms)
-            m4a_out = out_dir / f"{safe_stem}.m4a"
-            ok = await self._remux_to_m4a(raw_path, m4a_out)
-            raw_path.unlink(missing_ok=True)
-            if ok:
-                if progress_cb:
-                    progress_cb(1.0)
-                return m4a_out, None
-            return None, None
+            finally:
+                shutil.rmtree(hls_work_dir, ignore_errors=True)
         except TrackTooLargeError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -569,7 +586,16 @@ class Downloader:
         quality: int,
         out_dir: Path,
         progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
     ) -> Path:
+        def _check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise _DownloadCancelledError("Download cancelled.")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise _DownloadCancelledError("Download timed out.")
+
+        _check_cancelled()
         ffmpeg_dir = ensure_ffmpeg()
         safe_stem = sanitize_filename(f"{track.artist} - {track.title}")
         out_template = str(out_dir / f"{safe_stem}.%(ext)s")
@@ -578,6 +604,7 @@ class Downloader:
         fmt = "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
 
         def _hook(status: dict) -> None:
+            _check_cancelled()
             if not progress_cb:
                 return
             st = status.get("status")
@@ -594,6 +621,11 @@ class Downloader:
             elif st == "finished":
                 progress_cb(1.0)
 
+        socket_timeout = 20
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            socket_timeout = min(20, max(5, int(remaining)))
+
         ydl_opts: dict = {
             "format": fmt,
             "outtmpl": out_template,
@@ -601,7 +633,7 @@ class Downloader:
             "quiet": True,
             "no_warnings": True,
             "logger": _YtdlpLogger(),
-            "socket_timeout": 20,
+            "socket_timeout": socket_timeout,
             "retries": 2,
             "concurrent_fragment_downloads": 12,
             "ffmpeg_location": ffmpeg_dir,
@@ -616,6 +648,8 @@ class Downloader:
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([track.url])
+        except _DownloadCancelledError:
+            raise
         except Exception as exc:
             err_lower = str(exc).lower()
             if "drm protected" in err_lower or "this video is drm" in err_lower:
@@ -624,24 +658,33 @@ class Downloader:
                 ) from exc
             raise
 
+        _check_cancelled()
         candidates = [
             p
             for p in out_dir.iterdir()
-            if p.is_file() and not p.name.endswith((".part", ".ytdl"))
+            if p.is_file()
+            and not p.name.startswith("_")
+            and not p.name.endswith((".part", ".ytdl", ".tmp", ".bin"))
+            and p.suffix.lower() in _AUDIO_EXTENSIONS
         ]
-        if not candidates:
+        preferred = [
+            p for p in candidates if p.stem == safe_stem or p.name.startswith(safe_stem)
+        ]
+        pool = preferred or candidates
+        if not pool:
             raise DownloadError("Не удалось получить аудиофайл.")
-        downloaded = max(candidates, key=lambda p: p.stat().st_size)
+        downloaded = max(pool, key=lambda p: p.stat().st_size)
 
         # Native .m4a and .mp3 play directly in Telegram at original max fidelity
         if downloaded.suffix.lower() in {".m4a", ".mp3"}:
             return downloaded
 
         # Transcode non-native formats (.opus/.webm/.ogg/.wav/.flac) to 320 kbps MP3
+        _check_cancelled()
         mp3_out = out_dir / f"{safe_stem}.mp3"
         ffmpeg_bin = get_ffmpeg_bin()
         target_q = TARGET_QUALITY if quality >= TARGET_QUALITY else TARGET_QUALITY
-        subprocess.run(
+        proc = subprocess.Popen(
             [
                 ffmpeg_bin,
                 "-y",
@@ -663,10 +706,42 @@ class Downloader:
                 f"artist={track.artist}",
                 str(mp3_out),
             ],
-            check=True,
-            capture_output=True,
-            timeout=120,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
         )
+        ff_deadline = min(
+            time.monotonic() + 120.0,
+            deadline if deadline is not None else time.monotonic() + 120.0,
+        )
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise _DownloadCancelledError("Transcode cancelled.")
+                if time.monotonic() >= ff_deadline:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise _DownloadCancelledError("Transcode timed out.")
+                try:
+                    _out, stderr = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+            mp3_out.unlink(missing_ok=True)
+            raise
+
+        if proc.returncode != 0 or not mp3_out.is_file():
+            err_msg = stderr.decode("utf-8", errors="replace").strip()
+            mp3_out.unlink(missing_ok=True)
+            raise DownloadError(f"FFmpeg transcode failed: {err_msg}")
         downloaded.unlink(missing_ok=True)
         return mp3_out
 
@@ -721,23 +796,54 @@ class Downloader:
                                 track, temp_dir, progress_cb=progress_cb
                             )
 
-                        # 4. Last-resort yt-dlp fallback
+                        # 4. Last-resort yt-dlp fallback (isolated subdir + cancellable timeout)
                         if file_path is None and audio_bytes is None:
-                            file_path = await asyncio.wait_for(
-                                asyncio.to_thread(
-                                    self._download_sync,
-                                    track,
-                                    quality,
-                                    temp_dir,
-                                    progress_cb,
-                                ),
-                                timeout=float(self.settings.download_timeout_sec),
+                            ytdlp_dir = temp_dir / "ytdlp"
+                            ytdlp_dir.mkdir(exist_ok=True)
+                            cancel_ev = threading.Event()
+                            timeout_sec = float(self.settings.download_timeout_sec)
+                            deadline = time.monotonic() + timeout_sec
+
+                            def _invoke_sync() -> Path:
+                                if (
+                                    getattr(self._download_sync, "__func__", None)
+                                    is Downloader._download_sync
+                                ):
+                                    return self._download_sync(
+                                        track,
+                                        quality,
+                                        ytdlp_dir,
+                                        progress_cb,
+                                        cancel_event=cancel_ev,
+                                        deadline=deadline,
+                                    )
+                                return self._download_sync(
+                                    track, quality, ytdlp_dir, progress_cb
+                                )
+
+                            dl_task = asyncio.create_task(
+                                asyncio.to_thread(_invoke_sync)
                             )
+                            try:
+                                file_path = await asyncio.wait_for(
+                                    asyncio.shield(dl_task), timeout=timeout_sec
+                                )
+                            except BaseException:
+                                cancel_ev.set()
+                                try:
+                                    await asyncio.wait_for(dl_task, timeout=3.0)
+                                except BaseException:
+                                    dl_task.add_done_callback(
+                                        lambda _f, d=temp_dir: shutil.rmtree(
+                                            d, ignore_errors=True
+                                        )
+                                    )
+                                raise
                     except (TrackDrmProtectedError, TrackTooLargeError):
                         if thumb_task is not None:
                             thumb_task.cancel()
                         raise
-                    except asyncio.TimeoutError as exc:
+                    except (asyncio.TimeoutError, _DownloadCancelledError) as exc:
                         if thumb_task is not None:
                             thumb_task.cancel()
                         raise DownloadError(
@@ -837,6 +943,13 @@ class Downloader:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise
 
+    def _validate_duration(self, track: Track) -> None:
+        if track.duration and track.duration > self.settings.max_duration_sec:
+            max_min = self.settings.max_duration_sec // 60
+            raise TrackTooLongError(
+                f"Трек слишком длинный (лимит {max_min} мин)."
+            )
+
     async def download(
         self,
         track: Track,
@@ -846,11 +959,7 @@ class Downloader:
     ) -> DownloadResult:
         _ = quality  # Always deliver maximum available quality (up to 320 kbps)
 
-        if track.duration and track.duration > self.settings.max_duration_sec:
-            max_min = self.settings.max_duration_sec // 60
-            raise TrackTooLongError(
-                f"Трек слишком длинный (лимит {max_min} мин)."
-            )
+        self._validate_duration(track)
 
         try:
             return await self._download_single(
@@ -862,6 +971,7 @@ class Downloader:
             alt = await fallback_finder(track)
             if alt is None:
                 raise
+            self._validate_duration(alt)
             LOGGER.info(
                 "Auto-DRM fallback: %s -> %s (%s)", track.raw_id, alt.raw_id, alt.url
             )

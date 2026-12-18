@@ -9,7 +9,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from src.ffmpeg_utils import get_ffmpeg_bin
+from src.ffmpeg_utils import communicate_with_timeout, get_ffmpeg_bin
 
 LOGGER = logging.getLogger(__name__)
 
@@ -67,7 +67,7 @@ class AudioRecognizer:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _out, stderr = await asyncio.wait_for(proc.communicate(), timeout=20)
+        _out, stderr = await communicate_with_timeout(proc, timeout=20)
         if proc.returncode != 0 or not dst_path.is_file():
             err = stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(f"FFmpeg sample extraction failed: {err}")

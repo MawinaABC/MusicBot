@@ -38,13 +38,18 @@ def render_seo_landing_html(
 
     stats_html = ""
     if tracks_count > 0 or users_count > 0:
-        stats_html = (
-            f'<div class="stats">'
-            f'<div><b>{tracks_count:,}</b><span>треков в базе</span></div>'
-            f'<div><b>320</b><span>макс. качество</span></div>'
-            f'<div><b>0 ₽</b><span>бесплатно</span></div>'
-            f"</div>"
-        ).replace(",", " ")
+        stat_cards: list[str] = []
+        if tracks_count > 0:
+            stat_cards.append(
+                f"<div><b>{tracks_count:,}</b><span>треков в базе</span></div>".replace(",", " ")
+            )
+        if users_count > 0:
+            stat_cards.append(
+                f"<div><b>{users_count:,}</b><span>пользователей</span></div>".replace(",", " ")
+            )
+        stat_cards.append("<div><b>320</b><span>макс. качество</span></div>")
+        stat_cards.append("<div><b>0 ₽</b><span>бесплатно</span></div>")
+        stats_html = f'<div class="stats">{"".join(stat_cards)}</div>'
 
     return f"""<!DOCTYPE html>
 <html lang="ru">
@@ -124,26 +129,55 @@ def create_health_app(
     bot_username: str = "",
     public_url: str | None = None,
     channel_tag: str | None = DEFAULT_AUTOPOST_CHANNEL,
+    metrics_cache_ttl_sec: float = 5.0,
 ) -> web.Application:
     """Create an aiohttp app with / (SEO HTML for browsers, JSON for health probes), /health, /robots.txt, /sitemap.xml."""
     boot_time = started_at or time.monotonic()
     app = web.Application()
+    cache_ttl = max(0.0, float(metrics_cache_ttl_sec))
+    cache_lock = asyncio.Lock()
+    cached_extra: dict[str, Any] | None = None
+    cached_at: float = 0.0
 
     async def _collect_health() -> dict[str, Any]:
-        uptime = int(time.monotonic() - boot_time)
+        nonlocal cached_extra, cached_at
+        now = time.monotonic()
+        uptime = int(now - boot_time)
         payload: dict[str, Any] = {
             "status": "ok",
             "mode": mode,
             "uptime_sec": uptime,
         }
         if metrics_provider is not None:
-            try:
-                extra = await metrics_provider()
+            extra: dict[str, Any] | None = None
+            if (
+                cache_ttl > 0.0
+                and cached_extra is not None
+                and (now - cached_at) < cache_ttl
+            ):
+                extra = cached_extra
+            else:
+                async with cache_lock:
+                    now2 = time.monotonic()
+                    if (
+                        cache_ttl > 0.0
+                        and cached_extra is not None
+                        and (now2 - cached_at) < cache_ttl
+                    ):
+                        extra = cached_extra
+                    else:
+                        try:
+                            fetched = await metrics_provider()
+                            extra = dict(fetched)
+                            if extra.get("db_ok") is not False and cache_ttl > 0.0:
+                                cached_extra = extra
+                                cached_at = now2
+                        except Exception as exc:  # noqa: BLE001
+                            LOGGER.debug("Health metrics collection skipped: %s", exc)
+            if extra is not None:
                 payload.update(extra)
                 if extra.get("db_ok") is False:
                     payload["status"] = "degraded"
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("Health metrics collection skipped: %s", exc)
         return payload
 
     async def health_handler(_request: web.Request) -> web.Response:

@@ -22,6 +22,7 @@ from src.handlers.admin import (
     cb_admin_broadcast_execute,
     cb_admin_top,
     on_admin_broadcast_text,
+    wait_active_broadcasts,
 )
 from src.handlers.delivery import deliver_batch
 from src.handlers.discovery import _render_lyrics_page, cb_select_mood, cb_wave_mode
@@ -549,6 +550,7 @@ async def test_inline_playlist_shortcut_and_admin_top_broadcast(tmp_path: Path) 
             answer=AsyncMock(),
         )
         await cb_admin_broadcast_execute(cb_send, storage, settings)
+        await wait_active_broadcasts(timeout=5.0)
         assert bot_mock.send_message.await_count == 2
     finally:
         await storage.close()

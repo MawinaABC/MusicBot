@@ -12,6 +12,7 @@ from pathlib import Path
 
 from src.downloader import Downloader, DownloadError
 from src.ffmpeg_utils import (
+    communicate_with_timeout,
     get_audio_duration,
     get_ffmpeg_bin,
     tag_audio_file,
@@ -129,7 +130,7 @@ class AudioFxProcessor:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                _out, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+                _out, stderr = await communicate_with_timeout(proc, timeout=120)
 
             if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size < 1024:
                 err = stderr.decode("utf-8", errors="replace").strip()
@@ -324,7 +325,7 @@ class AudioFxProcessor:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        _out, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+        _out, stderr = await communicate_with_timeout(proc, timeout=120)
         if proc.returncode != 0 or not out_path.is_file():
             err = stderr.decode("utf-8", errors="replace").strip()
             LOGGER.warning("Audio FX processing failed (%s): %s", fx_preset, err)

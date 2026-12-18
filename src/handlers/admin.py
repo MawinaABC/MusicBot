@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
-
+import time
 from typing import Any
 
 from aiogram import F, Router
@@ -30,8 +31,36 @@ LOGGER = logging.getLogger(__name__)
 
 router = Router(name="admin")
 
-# Pending confirmed broadcast text per admin user_id
+# Pending confirmed broadcast text per admin user_id (mirrored in SQLite/Cloud KV)
 _PENDING_BROADCAST_TEXT: dict[int, str] = {}
+_BROADCAST_TEXT_KV_PREFIX = "admin_broadcast_pending:"
+_BROADCAST_STATUS_KV_PREFIX = "admin_broadcast_status:"
+
+# Active background broadcast jobs per admin user_id
+_ACTIVE_BROADCAST_TASKS: dict[int, asyncio.Task[None]] = {}
+
+
+async def wait_active_broadcasts(timeout: float | None = None) -> None:
+    """Wait for all currently running background broadcast tasks to complete."""
+    tasks = [t for t in _ACTIVE_BROADCAST_TASKS.values() if not t.done()]
+    if not tasks:
+        return
+    if timeout is None:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    else:
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True), timeout=timeout
+        )
+
+
+async def cancel_active_broadcasts() -> None:
+    """Gracefully cancel all active background broadcast tasks on shutdown."""
+    tasks = [t for t in _ACTIVE_BROADCAST_TASKS.values() if not t.done()]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _ACTIVE_BROADCAST_TASKS.clear()
 
 
 def _is_admin(user_id: int | None, settings: Settings) -> bool:
@@ -704,7 +733,7 @@ async def cb_admin_sync(
         await callback.answer()
         return
 
-    if not storage.is_cloud_connected:
+    if storage.cloud_db is None:
         await callback.answer("Облачная БД не настроена", show_alert=True)
         return
 
@@ -767,6 +796,7 @@ async def on_admin_broadcast_text(
         return
 
     _PENDING_BROADCAST_TEXT[user_id] = text
+    await storage.set_kv(f"{_BROADCAST_TEXT_KV_PREFIX}{user_id}", text)
     user_ids = await storage.get_all_user_ids()
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -788,19 +818,114 @@ async def on_admin_broadcast_text(
 
 @router.callback_query(F.data == "adm:bc_cancel")
 async def cb_admin_broadcast_cancel(
-    callback: CallbackQuery, settings: Settings
+    callback: CallbackQuery,
+    settings: Settings,
+    storage: Storage | None = None,
 ) -> None:
     user_id = callback.from_user.id if callback.from_user else 0
     if not _is_admin(user_id, settings):
         await callback.answer("⛔ Нет доступа.", show_alert=False)
         return
     _PENDING_BROADCAST_TEXT.pop(user_id, None)
+    if storage is not None:
+        await storage.set_kv(f"{_BROADCAST_TEXT_KV_PREFIX}{user_id}", "")
     if callback.message:
         try:
             await callback.message.edit_text("❌ Рассылка отменена.")
         except TelegramBadRequest:
             pass
     await callback.answer("Отменено")
+
+
+async def _run_broadcast_job(
+    *,
+    admin_id: int,
+    bot: Any,
+    status_message: Any,
+    storage: Storage,
+    user_ids: list[int],
+    text: str,
+) -> None:
+    total = len(user_ids)
+    sent_ok = 0
+    failed = 0
+    safe_body = html.escape(text)
+    last_progress_ts = time.monotonic()
+
+    async def _save_status(state: str, processed: int) -> None:
+        try:
+            await storage.set_kv(
+                f"{_BROADCAST_STATUS_KV_PREFIX}{admin_id}",
+                json.dumps(
+                    {
+                        "status": state,
+                        "total": total,
+                        "processed": processed,
+                        "sent_ok": sent_ok,
+                        "failed": failed,
+                        "updated_at": int(time.time()),
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("Could not persist broadcast status: %s", exc)
+
+    await _save_status("running", 0)
+    try:
+        for idx, uid in enumerate(user_ids, start=1):
+            delivered = False
+            for attempt in range(3):
+                try:
+                    await bot.send_message(chat_id=uid, text=safe_body)
+                    delivered = True
+                    break
+                except TelegramRetryAfter as exc:
+                    wait = max(0.0, float(exc.retry_after)) + 0.5
+                    LOGGER.warning(
+                        "Broadcast hit TelegramRetryAfter (%ss) for user %s; sleeping %.1fs",
+                        exc.retry_after,
+                        uid,
+                        wait,
+                    )
+                    if attempt < 2:
+                        await asyncio.sleep(wait)
+                        continue
+                    break
+                except Exception:  # noqa: BLE001
+                    break
+
+            if delivered:
+                sent_ok += 1
+            else:
+                failed += 1
+
+            now_mono = time.monotonic()
+            if idx < total and (idx % 25 == 0 or (now_mono - last_progress_ts) >= 4.0):
+                last_progress_ts = now_mono
+                await _save_status("running", idx)
+                try:
+                    await status_message.edit_text(
+                        f"📢 Отправляю рассылку (<b>{idx}/{total}</b>)...\n"
+                        f"📬 Доставлено: <b>{sent_ok}</b> · ⚠️ Ошибок/блок: <b>{failed}</b>"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            if idx < total:
+                await asyncio.sleep(0.05)
+
+        await _save_status("done", total)
+        try:
+            await status_message.edit_text(
+                f"✅ <b>Рассылка завершена!</b>\n"
+                f"📬 Доставлено: <b>{sent_ok}</b> · ⚠️ Ошибок/блок: <b>{failed}</b>"
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    except asyncio.CancelledError:
+        await _save_status("cancelled", sent_ok + failed)
+        raise
 
 
 @router.callback_query(F.data == "adm:bc_send")
@@ -815,13 +940,23 @@ async def cb_admin_broadcast_execute(
         await callback.answer()
         return
 
+    existing_task = _ACTIVE_BROADCAST_TASKS.get(user_id)
+    if existing_task is not None and not existing_task.done():
+        await callback.answer("⏳ Рассылка уже выполняется в фоне.", show_alert=True)
+        return
+
     text = _PENDING_BROADCAST_TEXT.pop(user_id, None)
+    if not text:
+        stored = await storage.get_kv(f"{_BROADCAST_TEXT_KV_PREFIX}{user_id}")
+        text = (stored or "").strip() or None
+    await storage.set_kv(f"{_BROADCAST_TEXT_KV_PREFIX}{user_id}", "")
+
     if not text:
         await callback.answer("Текст рассылки устарел.", show_alert=True)
         return
 
     user_ids = await storage.get_all_user_ids()
-    await callback.answer("📢 Запускаю рассылку...")
+    await callback.answer("📢 Запускаю рассылку в фоне...")
     try:
         await callback.message.edit_text(
             f"📢 Отправляю рассылку (<b>0/{len(user_ids)}</b>)..."
@@ -829,28 +964,21 @@ async def cb_admin_broadcast_execute(
     except TelegramBadRequest:
         pass
 
-    sent_ok = 0
-    failed = 0
-    safe_body = html.escape(text)
-    for uid in user_ids:
-        try:
-            await callback.bot.send_message(chat_id=uid, text=safe_body)
-            sent_ok += 1
-        except TelegramRetryAfter as exc:
-            await asyncio.sleep(min(float(exc.retry_after) + 0.5, 10.0))
-            try:
-                await callback.bot.send_message(chat_id=uid, text=safe_body)
-                sent_ok += 1
-            except Exception:  # noqa: BLE001
-                failed += 1
-        except Exception:  # noqa: BLE001
-            failed += 1
-        await asyncio.sleep(0.05)
+    task = asyncio.create_task(
+        _run_broadcast_job(
+            admin_id=user_id,
+            bot=callback.bot,
+            status_message=callback.message,
+            storage=storage,
+            user_ids=user_ids,
+            text=text,
+        ),
+        name=f"admin_broadcast_{user_id}",
+    )
+    _ACTIVE_BROADCAST_TASKS[user_id] = task
 
-    try:
-        await callback.message.edit_text(
-            f"✅ <b>Рассылка завершена!</b>\n"
-            f"📬 Доставлено: <b>{sent_ok}</b> · ⚠️ Ошибок/блок: <b>{failed}</b>"
-        )
-    except TelegramBadRequest:
-        pass
+    def _cleanup_done(done_task: asyncio.Task[None]) -> None:
+        if _ACTIVE_BROADCAST_TASKS.get(user_id) is done_task:
+            _ACTIVE_BROADCAST_TASKS.pop(user_id, None)
+
+    task.add_done_callback(_cleanup_done)
