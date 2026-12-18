@@ -131,6 +131,7 @@ def create_health_app(
     public_url: str | None = None,
     channel_tag: str | None = DEFAULT_AUTOPOST_CHANNEL,
     metrics_cache_ttl_sec: float = 5.0,
+    bot_username_provider: Callable[[], str] | None = None,
 ) -> web.Application:
     """Create an aiohttp app with / (SEO HTML for browsers, JSON for health probes), /health, /robots.txt, /sitemap.xml."""
     boot_time = started_at or time.monotonic()
@@ -170,7 +171,11 @@ def create_health_app(
                         try:
                             fetched = await metrics_provider()
                             extra = dict(fetched)
-                            if extra.get("db_ok") is not False and cache_ttl > 0.0:
+                            if (
+                                extra.get("db_ok") is not False
+                                and not extra.get("starting")
+                                and cache_ttl > 0.0
+                            ):
                                 cached_extra = extra
                                 cached_at = now2
                         except Exception as exc:  # noqa: BLE001
@@ -188,8 +193,11 @@ def create_health_app(
         accept = (request.headers.get("Accept") or "").lower()
         if "text/html" in accept and request.method == "GET":
             data = await _collect_health()
+            resolved_username = (
+                bot_username_provider() if bot_username_provider is not None else bot_username
+            )
             page = render_seo_landing_html(
-                bot_username=bot_username,
+                bot_username=resolved_username,
                 tracks_count=int(data.get("tracks_count") or 0),
                 users_count=int(data.get("users_count") or 0),
                 channel_tag=channel_tag,
@@ -219,6 +227,144 @@ def create_health_app(
     return app
 
 
+class EarlyWebServer:
+    """Binds 0.0.0.0:$PORT immediately at boot so Render port scan & /health pass in <100ms.
+
+    Live metrics and Telegram webhook dispatching are attached once storage & dispatcher
+    finish initializing; any webhook POST arriving during that brief window waits cleanly.
+    """
+
+    def __init__(self, settings: Settings, *, webhook_ready_timeout_sec: float = 15.0) -> None:
+        self.settings = settings
+        self.mode = settings.effective_mode
+        self._webhook_ready_timeout_sec = max(0.5, float(webhook_ready_timeout_sec))
+        self._metrics_provider: MetricsProvider | None = None
+        self._bot_username: str = DEFAULT_BOT_USERNAME
+        self._webhook_handler: SimpleRequestHandler | None = None
+        self._webhook_ready = asyncio.Event()
+        self._stopping = False
+        self._dp: Dispatcher | None = None
+        self._bot: Bot | None = None
+        self._dp_started = False
+        self._runner: web.AppRunner | None = None
+        self._started = False
+
+        async def _dynamic_metrics() -> dict[str, Any]:
+            if self._metrics_provider is None:
+                return {"starting": True}
+            return await self._metrics_provider()
+
+        public_url = (
+            settings.webhook_url
+            if self.mode == "webhook"
+            else settings.keep_alive_url
+        )
+        self.app = create_health_app(
+            mode=self.mode,
+            metrics_provider=_dynamic_metrics,
+            bot_username=self._bot_username,
+            bot_username_provider=lambda: self._bot_username,
+            public_url=public_url,
+            channel_tag=settings.autopost_channel_id,
+        )
+        if self.mode == "webhook":
+            self.app.router.add_route("POST", settings.webhook_path, self._handle_webhook)
+
+    async def _handle_webhook(self, request: web.Request) -> web.Response:
+        if self._webhook_handler is None and not self._stopping:
+            try:
+                await asyncio.wait_for(
+                    self._webhook_ready.wait(),
+                    timeout=self._webhook_ready_timeout_sec,
+                )
+            except asyncio.TimeoutError:
+                pass
+        handler = self._webhook_handler
+        if handler is None or self._stopping:
+            return web.Response(text="Service starting", status=503)
+        return await handler.handle(request)
+
+    async def start(self) -> None:
+        if self._started:
+            return
+        self._runner = web.AppRunner(self.app)
+        await self._runner.setup()
+        site = web.TCPSite(
+            self._runner, host=self.settings.host, port=self.settings.port
+        )
+        await site.start()
+        self._started = True
+        LOGGER.info(
+            "HTTP server listening on %s:%d (mode=%s)",
+            self.settings.host,
+            self.settings.port,
+            self.mode,
+        )
+
+    def attach_runtime(
+        self,
+        *,
+        metrics_provider: MetricsProvider | None = None,
+        bot_username: str = "",
+    ) -> None:
+        if metrics_provider is not None:
+            self._metrics_provider = metrics_provider
+        if bot_username:
+            self._bot_username = bot_username
+
+    async def attach_webhook(
+        self,
+        bot: Bot,
+        dp: Dispatcher,
+        *,
+        metrics_provider: MetricsProvider | None = None,
+        bot_username: str = "",
+    ) -> None:
+        self.attach_runtime(
+            metrics_provider=metrics_provider, bot_username=bot_username
+        )
+        self._bot = bot
+        self._dp = dp
+        self._webhook_handler = SimpleRequestHandler(
+            dispatcher=dp,
+            bot=bot,
+            secret_token=self.settings.webhook_secret,
+        )
+        workflow_data = {
+            "app": self.app,
+            "dispatcher": dp,
+            **dp.workflow_data,
+            "bot": bot,
+        }
+        await dp.emit_startup(**workflow_data)
+        self._dp_started = True
+        self._webhook_ready.set()
+
+    async def stop(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        self._webhook_ready.set()
+        if self._dp_started and self._dp is not None and self._bot is not None:
+            workflow_data = {
+                "app": self.app,
+                "dispatcher": self._dp,
+                **self._dp.workflow_data,
+                "bot": self._bot,
+            }
+            try:
+                await self._dp.emit_shutdown(**workflow_data)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Dispatcher shutdown hook error: %s", exc)
+            self._dp_started = False
+        if self._runner is not None:
+            try:
+                await self._runner.cleanup()
+            finally:
+                self._runner = None
+                self._started = False
+
+
 async def run_webhook(
     bot: Bot,
     dp: Dispatcher,
@@ -226,38 +372,50 @@ async def run_webhook(
     keep_alive: KeepAliveTask | None = None,
     metrics_provider: MetricsProvider | None = None,
     bot_username: str = "",
+    web_server: EarlyWebServer | None = None,
 ) -> None:
     """Run bot in webhook mode on Render / cloud platforms."""
     assert settings.webhook_url is not None
     full_webhook_url = f"{settings.webhook_url}{settings.webhook_path}"
 
-    app = create_health_app(
-        mode="webhook",
-        metrics_provider=metrics_provider,
-        bot_username=bot_username,
-        public_url=settings.webhook_url,
-        channel_tag=settings.autopost_channel_id,
-    )
-    handler = SimpleRequestHandler(
-        dispatcher=dp,
-        bot=bot,
-        secret_token=settings.webhook_secret,
-    )
-    handler.register(app, path=settings.webhook_path)
-    setup_application(app, dp, bot=bot)
+    runner: web.AppRunner | None = None
+    if web_server is not None:
+        if not web_server._started:
+            await web_server.start()
+        await web_server.attach_webhook(
+            bot,
+            dp,
+            metrics_provider=metrics_provider,
+            bot_username=bot_username,
+        )
+    else:
+        app = create_health_app(
+            mode="webhook",
+            metrics_provider=metrics_provider,
+            bot_username=bot_username,
+            public_url=settings.webhook_url,
+            channel_tag=settings.autopost_channel_id,
+        )
+        handler = SimpleRequestHandler(
+            dispatcher=dp,
+            bot=bot,
+            secret_token=settings.webhook_secret,
+        )
+        handler.register(app, path=settings.webhook_path)
+        setup_application(app, dp, bot=bot)
 
-    async def on_shutdown(_app: web.Application) -> None:
-        # Do NOT call bot.delete_webhook() here to prevent rolling-deploy races on Render.
-        if keep_alive:
-            await keep_alive.stop()
+        async def on_shutdown(_app: web.Application) -> None:
+            # Do NOT call bot.delete_webhook() here to prevent rolling-deploy races on Render.
+            if keep_alive:
+                await keep_alive.stop()
 
-    app.on_shutdown.append(on_shutdown)
+        app.on_shutdown.append(on_shutdown)
 
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, host=settings.host, port=settings.port)
-    await site.start()
-    LOGGER.info("Webhook server listening on %s:%d", settings.host, settings.port)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, host=settings.host, port=settings.port)
+        await site.start()
+        LOGGER.info("Webhook server listening on %s:%d", settings.host, settings.port)
 
     async def _register_webhook_with_retry() -> None:
         delay = 2.0
@@ -308,7 +466,12 @@ async def run_webhook(
                 await webhook_task
             except asyncio.CancelledError:
                 pass
-        await runner.cleanup()
+        if keep_alive:
+            await keep_alive.stop()
+        if web_server is not None:
+            await web_server.stop()
+        elif runner is not None:
+            await runner.cleanup()
 
 
 async def run_polling(
@@ -318,10 +481,18 @@ async def run_polling(
     keep_alive: KeepAliveTask | None = None,
     metrics_provider: MetricsProvider | None = None,
     bot_username: str = "",
+    web_server: EarlyWebServer | None = None,
 ) -> None:
     """Run bot in long-polling mode (local development), with optional health server."""
     runner: web.AppRunner | None = None
-    if settings.enable_health_server:
+    if web_server is not None:
+        if not web_server._started:
+            await web_server.start()
+        web_server.attach_runtime(
+            metrics_provider=metrics_provider,
+            bot_username=bot_username,
+        )
+    elif settings.enable_health_server:
         health_app = create_health_app(
             mode="polling",
             metrics_provider=metrics_provider,
@@ -345,5 +516,7 @@ async def run_polling(
     finally:
         if keep_alive:
             await keep_alive.stop()
-        if runner is not None:
+        if web_server is not None:
+            await web_server.stop()
+        elif runner is not None:
             await runner.cleanup()

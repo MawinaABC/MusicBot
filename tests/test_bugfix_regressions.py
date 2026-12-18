@@ -1297,3 +1297,88 @@ async def test_startup_non_blocking_cloud_hydration_and_fast_health_check(
         gate.set()
         await storage.close()
 
+
+@pytest.mark.asyncio
+async def test_early_web_server_binds_before_runtime_and_handles_webhooks(
+    tmp_path: Path,
+) -> None:
+    """Verify EarlyWebServer serves /health 200 immediately and buffers webhooks until attach."""
+    import socket
+    from aiogram import Bot, Dispatcher
+    from src.web import EarlyWebServer
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    settings = Settings(
+        bot_token="123456:TESTTOKEN",
+        bot_mode="webhook",
+        effective_mode="webhook",
+        webhook_url=f"http://127.0.0.1:{port}",
+        webhook_secret="secret-xyz",
+        webhook_path="/webhook/testpath",
+        host="127.0.0.1",
+        port=port,
+        default_quality=320,
+        max_duration_sec=900,
+        max_file_size_mb=48,
+        search_limit=24,
+        page_size=6,
+        db_path=tmp_path / "early.db",
+        proxy_url=None,
+        cookies_file=None,
+        keep_alive_enabled=False,
+        keep_alive_interval_sec=600,
+        keep_alive_url=None,
+        enable_health_server=True,
+    )
+
+    server = EarlyWebServer(settings, webhook_ready_timeout_sec=3.0)
+    await server.start()
+    bot = Bot(token=settings.bot_token)
+    dp = Dispatcher()
+    try:
+        async with aiohttp.ClientSession() as session:
+            # 1. Before runtime attaches: /health is already 200 OK with starting=True
+            async with session.get(f"http://127.0.0.1:{port}/health") as resp:
+                assert resp.status == 200
+                body = await resp.json()
+                assert body["status"] == "ok"
+                assert body["starting"] is True
+
+            # 2. A webhook POST arriving right before attach waits and then gets checked
+            async def _send_early_post() -> int:
+                async with session.post(
+                    f"http://127.0.0.1:{port}/webhook/testpath",
+                    headers={"X-Telegram-Bot-Api-Secret-Token": "wrong-secret"},
+                    json={"update_id": 1},
+                ) as resp:
+                    return resp.status
+
+            post_task = asyncio.create_task(_send_early_post())
+            await asyncio.sleep(0.05)
+
+            async def _live_metrics() -> dict[str, Any]:
+                return {"db_ok": True, "tracks_count": 42, "users_count": 7}
+
+            await server.attach_webhook(
+                bot,
+                dp,
+                metrics_provider=_live_metrics,
+                bot_username="TestBot",
+            )
+            assert await post_task == 401
+
+            # 3. After attach: /health immediately reflects live metrics without stale starting flag
+            async with session.get(f"http://127.0.0.1:{port}/health") as resp:
+                assert resp.status == 200
+                body2 = await resp.json()
+                assert body2["status"] == "ok"
+                assert "starting" not in body2
+                assert body2["tracks_count"] == 42
+                assert body2["users_count"] == 7
+    finally:
+        await server.stop()
+        await bot.session.close()
+

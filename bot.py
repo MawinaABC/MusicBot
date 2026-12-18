@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import traceback
 from typing import Any
+
+if __name__ == "__main__":
+    print("[boot] Loading MusicBot...", flush=True)
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -31,7 +35,7 @@ from src.middlewares import (
 from src.music_service import MusicService
 from src.recognizer import AudioRecognizer
 from src.storage import Storage
-from src.web import run_polling, run_webhook
+from src.web import EarlyWebServer, run_polling, run_webhook
 
 LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +68,7 @@ def setup_logging() -> None:
         format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
         stream=sys.stdout,
+        force=True,
     )
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
@@ -118,7 +123,14 @@ async def _setup_bot_commands(bot: Bot, admin_ids: frozenset[int]) -> None:
 async def main() -> None:
     setup_logging()
     settings = load_settings(require_token=True)
+    LOGGER.info(
+        "Booting MusicBot (mode=%s, host=%s, port=%d)",
+        settings.effective_mode,
+        settings.host,
+        settings.port,
+    )
 
+    web_server: EarlyWebServer | None = None
     http_client: HttpClient | None = None
     bot: Bot | None = None
     storage: Storage | None = None
@@ -129,6 +141,11 @@ async def main() -> None:
     autopost_task: asyncio.Task[None] | None = None
 
     try:
+        # Bind 0.0.0.0:$PORT immediately before any DB/network init so Render port scan & /health pass right away.
+        if settings.effective_mode == "webhook" or settings.enable_health_server:
+            web_server = EarlyWebServer(settings)
+            await web_server.start()
+
         http_client = HttpClient()
         bot = Bot(
             token=settings.bot_token,
@@ -252,6 +269,7 @@ async def main() -> None:
                 keep_alive=keep_alive,
                 metrics_provider=_health_metrics,
                 bot_username=bot_username,
+                web_server=web_server,
             )
         else:
             await run_polling(
@@ -261,8 +279,11 @@ async def main() -> None:
                 keep_alive=keep_alive,
                 metrics_provider=_health_metrics,
                 bot_username=bot_username,
+                web_server=web_server,
             )
     finally:
+        if web_server is not None:
+            await web_server.stop()
         maint_stop.set()
         bg_tasks = [
             t
@@ -292,3 +313,7 @@ if __name__ == "__main__":
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
         pass
+    except BaseException:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        raise

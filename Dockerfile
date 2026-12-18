@@ -18,4 +18,4 @@ ENV PYTHONUNBUFFERED=1 \
 
 EXPOSE 10000
 
-CMD ["python", "bot.py"]
+CMD ["python", "-u", "bot.py"]
