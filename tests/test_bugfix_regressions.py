@@ -1261,3 +1261,39 @@ async def test_bugs3_4_7_turso_migrations_and_cloud_admin_analytics() -> None:
         await http_client.close()
         await runner.cleanup()
 
+
+@pytest.mark.asyncio
+async def test_startup_non_blocking_cloud_hydration_and_fast_health_check(
+    tmp_path: Path,
+) -> None:
+    """Verify slow cloud init never blocks startup or /health beyond cloud_init_wait_sec."""
+    cloud = _InMemoryCloudDb()
+    gate = asyncio.Event()
+
+    async def slow_init() -> None:
+        await gate.wait()
+
+    cloud.init = slow_init  # type: ignore[method-assign]
+
+    storage = Storage(tmp_path / "fast_boot.db", cloud_db=cloud)
+    t0 = time.monotonic()
+    await storage.init(cloud_init_wait_sec=0.1)
+    elapsed = time.monotonic() - t0
+    try:
+        assert elapsed < 1.5
+        assert storage.is_cloud_connected is False
+
+        # Health metrics respond immediately even while cloud connect is pending
+        metrics = await storage.get_health_metrics()
+        assert metrics["db_ok"] is True
+
+        # Once cloud responds, background task finishes connecting seamlessly
+        gate.set()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not storage.is_cloud_connected:
+            await asyncio.sleep(0.02)
+        assert storage.is_cloud_connected is True
+    finally:
+        gate.set()
+        await storage.close()
+

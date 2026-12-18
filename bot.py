@@ -96,6 +96,25 @@ async def _warmup_runtime(music_service: MusicService) -> None:
         LOGGER.debug("Runtime warmup skipped: %s", exc)
 
 
+async def _setup_bot_commands(bot: Bot, admin_ids: frozenset[int]) -> None:
+    """Register Telegram bot command menus in the background so port binding is never delayed."""
+    try:
+        await asyncio.wait_for(bot.set_my_commands(BOT_COMMANDS), timeout=15.0)
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("Failed to set Telegram bot commands menu: %s", exc)
+
+    for admin_id in admin_ids:
+        try:
+            await asyncio.wait_for(
+                bot.set_my_commands(
+                    ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=admin_id)
+                ),
+                timeout=10.0,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("Admin command scope skipped for %s: %s", admin_id, exc)
+
+
 async def main() -> None:
     setup_logging()
     settings = load_settings(require_token=True)
@@ -106,6 +125,7 @@ async def main() -> None:
     maint_stop = asyncio.Event()
     maint_task: asyncio.Task[None] | None = None
     warmup_task: asyncio.Task[None] | None = None
+    commands_task: asyncio.Task[None] | None = None
     autopost_task: asyncio.Task[None] | None = None
 
     try:
@@ -117,7 +137,7 @@ async def main() -> None:
 
         cloud_db = create_cloud_db(settings, http_client, bot=bot)
         storage = Storage(settings.db_path, cloud_db=cloud_db)
-        await storage.init()
+        await storage.init(cloud_init_wait_sec=5.0)
 
         music_service = MusicService(
             storage=storage,
@@ -142,24 +162,14 @@ async def main() -> None:
         )
 
         try:
-            me = await bot.get_me()
+            me = await asyncio.wait_for(bot.get_me(), timeout=3.0)
             bot_username = me.username or DEFAULT_BOT_USERNAME
         except Exception:  # noqa: BLE001
             bot_username = DEFAULT_BOT_USERNAME
 
-        try:
-            await bot.set_my_commands(BOT_COMMANDS)
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("Failed to set Telegram bot commands menu: %s", exc)
-
-        # Expose /admin command exclusively in admin chats
-        for admin_id in settings.admin_ids:
-            try:
-                await bot.set_my_commands(
-                    ADMIN_COMMANDS, scope=BotCommandScopeChat(chat_id=admin_id)
-                )
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.debug("Admin command scope skipped for %s: %s", admin_id, exc)
+        commands_task = asyncio.create_task(
+            _setup_bot_commands(bot, settings.admin_ids), name="setup_bot_commands"
+        )
 
         dp = Dispatcher()
         dp.workflow_data.update(
@@ -254,7 +264,11 @@ async def main() -> None:
             )
     finally:
         maint_stop.set()
-        bg_tasks = [t for t in (maint_task, warmup_task, autopost_task) if t is not None]
+        bg_tasks = [
+            t
+            for t in (maint_task, warmup_task, commands_task, autopost_task)
+            if t is not None
+        ]
         for task in bg_tasks:
             task.cancel()
         for task in bg_tasks:

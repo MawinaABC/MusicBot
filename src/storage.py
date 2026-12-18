@@ -144,6 +144,7 @@ class Storage:
         self._sync_in_flight = False
         self._has_offline_writes = False
         self._sync_worker_task: asyncio.Task[None] | None = None
+        self._connect_task: asyncio.Task[bool] | None = None
 
     def _connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1236,7 +1237,7 @@ class Storage:
     def pending_sync_jobs(self) -> int:
         return len(self._sync_deque) + (1 if self._sync_in_flight else 0)
 
-    async def init(self) -> None:
+    async def init(self, *, cloud_init_wait_sec: float | None = None) -> None:
         async with self._lock:
             await asyncio.to_thread(self._init_sync)
             persisted_outbox = (
@@ -1262,13 +1263,34 @@ class Storage:
                 bind_fn(self.export_cloud_snapshot, _local_stats)
 
             self._sync_stop_event.clear()
-            await self._try_connect_cloud()
+            if cloud_init_wait_sec is None:
+                await self._try_connect_cloud()
+            else:
+                self._connect_task = asyncio.create_task(
+                    self._try_connect_cloud(), name="cloud_initial_connect"
+                )
+                done, _pending = await asyncio.wait(
+                    {self._connect_task}, timeout=max(0.0, float(cloud_init_wait_sec))
+                )
+                if not done:
+                    LOGGER.info(
+                        "Cloud DB (%s) initial hydration continuing in background so HTTP server binds immediately.",
+                        self.cloud_db.backend_name,
+                    )
             if self._sync_worker_task is None or self._sync_worker_task.done():
                 self._sync_worker_task = asyncio.create_task(
                     self._cloud_sync_loop(), name="cloud_sync_worker"
                 )
 
     async def close(self) -> None:
+        if self._connect_task is not None and not self._connect_task.done():
+            self._connect_task.cancel()
+            try:
+                await self._connect_task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        self._connect_task = None
+
         if self._sync_worker_task is not None:
             has_snapshot = callable(getattr(self.cloud_db, "flush_snapshot", None))
             if self._cloud_ready and (
@@ -3683,7 +3705,18 @@ class Storage:
 
     async def get_health_metrics(self) -> dict[str, Any]:
         try:
-            async with self._lock:
-                return await asyncio.to_thread(self._get_health_metrics_sync)
+            await asyncio.wait_for(self._lock.acquire(), timeout=1.0)
+        except asyncio.TimeoutError:
+            return {
+                "db_ok": True,
+                "hydrating": True,
+                "cloud_connected": self.is_cloud_connected,
+                "cloud_backend": self.cloud_db.backend_name if self.cloud_db else "local",
+                "pending_sync_jobs": self.pending_sync_jobs,
+            }
+        try:
+            return await asyncio.to_thread(self._get_health_metrics_sync)
         except Exception:  # noqa: BLE001
             return {"db_ok": False}
+        finally:
+            self._lock.release()

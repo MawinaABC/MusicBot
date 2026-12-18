@@ -1090,11 +1090,11 @@ class TursoHttpClient(CloudDatabase):
                 (max_cached_tracks,),
             ),
             (
-                "SELECT user_id, track_key, quality, created_at FROM cloud_downloads ORDER BY created_at DESC LIMIT 50000",
+                "SELECT user_id, track_key, quality, created_at FROM cloud_downloads ORDER BY created_at DESC LIMIT 10000",
                 (),
             ),
             (
-                "SELECT user_id, query, created_at FROM cloud_search_history ORDER BY created_at DESC LIMIT 20000",
+                "SELECT user_id, query, created_at FROM cloud_search_history ORDER BY created_at DESC LIMIT 5000",
                 (),
             ),
             (
@@ -1400,19 +1400,25 @@ _PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at BIGINT NOT NULL
     )
     """,
-    "ALTER TABLE cloud_users ADD COLUMN IF NOT EXISTS referred_by BIGINT",
-    "ALTER TABLE cloud_users ADD COLUMN IF NOT EXISTS source TEXT",
-    "ALTER TABLE cloud_user_settings ADD COLUMN IF NOT EXISTS quality INTEGER NOT NULL DEFAULT 320",
-    "ALTER TABLE cloud_user_settings ADD COLUMN IF NOT EXISTS quick_download INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE cloud_user_settings ADD COLUMN IF NOT EXISTS hide_branding INTEGER NOT NULL DEFAULT 0",
     "CREATE INDEX IF NOT EXISTS idx_cu_last_seen ON cloud_users (last_seen_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_cu_first_seen ON cloud_users (first_seen_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_cu_referred_by ON cloud_users (referred_by)",
     "CREATE INDEX IF NOT EXISTS idx_cd_created ON cloud_downloads (created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_cac_created ON cloud_audio_cache (created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_cafx_created ON cloud_audio_fx_cache (created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_csh_user_created ON cloud_search_history (user_id, created_at DESC)",
     "CREATE INDEX IF NOT EXISTS idx_csh_created ON cloud_search_history (created_at DESC)",
+)
+
+_PG_MIGRATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    ("cloud_users", "referred_by", "BIGINT"),
+    ("cloud_users", "source", "TEXT"),
+    ("cloud_user_settings", "quality", "INTEGER NOT NULL DEFAULT 320"),
+    ("cloud_user_settings", "quick_download", "INTEGER NOT NULL DEFAULT 1"),
+    ("cloud_user_settings", "hide_branding", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_PG_POST_MIGRATION_INDEXES: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS idx_cu_referred_by ON cloud_users (referred_by)",
 )
 
 
@@ -1450,6 +1456,7 @@ class PostgresCloudClient(CloudDatabase):
             "dsn": self.database_url,
             "min_size": 1,
             "max_size": 5,
+            "timeout": 10.0,
             "command_timeout": 12.0,
         }
         if self._needs_ssl():
@@ -1459,6 +1466,26 @@ class PostgresCloudClient(CloudDatabase):
         async with self._pool.acquire() as conn:
             for ddl in _PG_SCHEMA_STATEMENTS:
                 await conn.execute(ddl)
+            col_rows = await conn.fetch(
+                """
+                SELECT table_name, column_name
+                FROM information_schema.columns
+                WHERE table_schema = current_schema()
+                  AND table_name IN ('cloud_users', 'cloud_user_settings')
+                """
+            )
+            existing_cols: dict[str, set[str]] = {}
+            for row in col_rows:
+                existing_cols.setdefault(str(row["table_name"]), set()).add(
+                    str(row["column_name"])
+                )
+            for table, col, definition in _PG_MIGRATION_COLUMNS:
+                if col not in existing_cols.get(table, set()):
+                    await conn.execute(
+                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} {definition}"
+                    )
+            for idx_sql in _PG_POST_MIGRATION_INDEXES:
+                await conn.execute(idx_sql)
         LOGGER.info("PostgreSQL Cloud DB initialized")
 
     async def close(self) -> None:
@@ -2000,10 +2027,10 @@ class PostgresCloudClient(CloudDatabase):
                 max_cached_tracks,
             )
             downloads = await conn.fetch(
-                "SELECT user_id, track_key, quality, created_at FROM cloud_downloads ORDER BY created_at DESC LIMIT 50000"
+                "SELECT user_id, track_key, quality, created_at FROM cloud_downloads ORDER BY created_at DESC LIMIT 10000"
             )
             search_hist = await conn.fetch(
-                "SELECT user_id, query, created_at FROM cloud_search_history ORDER BY created_at DESC LIMIT 20000"
+                "SELECT user_id, query, created_at FROM cloud_search_history ORDER BY created_at DESC LIMIT 5000"
             )
             group_settings = await conn.fetch(
                 "SELECT chat_id, auto_links, updated_at FROM cloud_group_settings"
@@ -2221,7 +2248,7 @@ class TelegramCloudClient(CloudDatabase):
 
     async def _discover_and_download_pinned(self) -> dict[str, Any]:
         t0 = time.monotonic()
-        chat = await self.bot.get_chat(self.chat_id)
+        chat = await asyncio.wait_for(self.bot.get_chat(self.chat_id), timeout=15.0)
         self._last_latency_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
         self._chat_accessible = True
 
@@ -2237,12 +2264,14 @@ class TelegramCloudClient(CloudDatabase):
         if not file_id:
             raise CloudDbError("Pinned cloud DB message has no document file_id.")
 
-        file_obj = await self.bot.get_file(file_id)
+        file_obj = await asyncio.wait_for(self.bot.get_file(file_id), timeout=15.0)
         file_path = getattr(file_obj, "file_path", None)
         if not file_path:
             raise CloudDbError("Telegram get_file returned no file_path for cloud DB snapshot.")
 
-        buf = await self.bot.download_file(file_path)  # type: ignore[arg-type]
+        buf = await asyncio.wait_for(
+            self.bot.download_file(file_path), timeout=25.0  # type: ignore[arg-type]
+        )
         raw_bytes = buf.read() if buf is not None else b""
         if not raw_bytes:
             raise CloudDbError("Downloaded empty cloud DB snapshot from Telegram.")

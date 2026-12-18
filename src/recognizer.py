@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import logging
 import shutil
 import tempfile
@@ -39,10 +40,8 @@ class AudioRecognizer:
         if not self.enabled:
             return False
         try:
-            import shazamio  # noqa: F401
-
-            return True
-        except ImportError:
+            return importlib.util.find_spec("shazamio") is not None
+        except Exception:  # noqa: BLE001
             return False
 
     async def _extract_sample_wav(self, src_path: Path, dst_path: Path) -> Path:

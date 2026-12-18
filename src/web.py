@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 
@@ -245,22 +246,11 @@ async def run_webhook(
     handler.register(app, path=settings.webhook_path)
     setup_application(app, dp, bot=bot)
 
-    async def on_startup(_app: web.Application) -> None:
-        await bot.set_webhook(
-            url=full_webhook_url,
-            secret_token=settings.webhook_secret,
-            drop_pending_updates=False,
-        )
-        LOGGER.info("Webhook registered at %s", full_webhook_url)
-        if keep_alive and settings.keep_alive_enabled:
-            keep_alive.start()
-
     async def on_shutdown(_app: web.Application) -> None:
         # Do NOT call bot.delete_webhook() here to prevent rolling-deploy races on Render.
         if keep_alive:
             await keep_alive.stop()
 
-    app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
 
     runner = web.AppRunner(app)
@@ -269,9 +259,55 @@ async def run_webhook(
     await site.start()
     LOGGER.info("Webhook server listening on %s:%d", settings.host, settings.port)
 
+    async def _register_webhook_with_retry() -> None:
+        delay = 2.0
+        for attempt in range(1, 6):
+            try:
+                await asyncio.wait_for(
+                    bot.set_webhook(
+                        url=full_webhook_url,
+                        secret_token=settings.webhook_secret,
+                        drop_pending_updates=False,
+                    ),
+                    timeout=15.0,
+                )
+                LOGGER.info("Webhook registered at %s", full_webhook_url)
+                return
+            except TelegramRetryAfter as exc:
+                wait = max(1.0, float(exc.retry_after)) + 0.5
+                LOGGER.warning(
+                    "set_webhook hit TelegramRetryAfter (%ss); retrying in %.1fs (attempt %d/5)",
+                    exc.retry_after,
+                    wait,
+                    attempt,
+                )
+                await asyncio.sleep(wait)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning(
+                    "set_webhook failed (attempt %d/5): %s; retrying in %.1fs",
+                    attempt,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2.0, 30.0)
+        LOGGER.error("Failed to register webhook at %s after 5 attempts", full_webhook_url)
+
+    if keep_alive and settings.keep_alive_enabled:
+        keep_alive.start()
+    webhook_task = asyncio.create_task(
+        _register_webhook_with_retry(), name="register_webhook"
+    )
+
     try:
         await asyncio.Event().wait()
     finally:
+        if not webhook_task.done():
+            webhook_task.cancel()
+            try:
+                await webhook_task
+            except asyncio.CancelledError:
+                pass
         await runner.cleanup()
 
 
